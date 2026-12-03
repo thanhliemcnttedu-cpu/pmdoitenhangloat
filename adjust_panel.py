@@ -57,6 +57,8 @@ class AdjustPanel(QFrame):
                                    "Chỉ có tác dụng khi máy tìm thấy khuôn mặt.")
         self.sl_skin, self.lb_skin = self._slider(0, 100, 0)
         self.sl_skin.setToolTip("Làm mịn da trên các khuôn mặt máy tìm thấy; mắt, môi, tóc và nền vẫn nét.")
+        self.sl_sky, self.lb_sky = self._slider(0, 100, 0)
+        self.sl_sky.setToolTip("Nhuộm xanh bầu trời đang trắng xóa (ảnh ngoài trời). Chỉ có tác dụng khi máy nhận ra bầu trời; 0 = giữ nguyên.")
         rows = [("Độ sáng", self.sl_brightness, self.lb_brightness),
                 ("Tương phản", self.sl_contrast, self.lb_contrast),
                 ("Sáng vùng tối", self.sl_gamma, self.lb_gamma),
@@ -65,7 +67,8 @@ class AdjustPanel(QFrame):
                 ("Độ nét", self.sl_sharpen, self.lb_sharpen),
                 ("Khử nhiễu", self.sl_denoise, self.lb_denoise),
                 ("Sáng chủ thể", self.sl_subject, self.lb_subject),
-                ("Da mịn", self.sl_skin, self.lb_skin)]
+                ("Da mịn", self.sl_skin, self.lb_skin),
+                ("Trời xanh", self.sl_sky, self.lb_sky)]
         for r, (name, sl, lb) in enumerate(rows):
             grid.addWidget(QLabel(name), r, 0)
             grid.addWidget(sl, r, 1)
@@ -101,7 +104,7 @@ class AdjustPanel(QFrame):
             self.btn_clear.hide()
         for sl in (self.sl_brightness, self.sl_contrast, self.sl_gamma,
                    self.sl_saturation, self.sl_temperature, self.sl_sharpen, self.sl_denoise,
-                   self.sl_subject, self.sl_skin):
+                   self.sl_subject, self.sl_skin, self.sl_sky):
             sl.valueChanged.connect(self._on_slider)
         self.chk_auto.toggled.connect(self._on_slider)
         self.btn_dark.clicked.connect(self._make_dark_friendly)
@@ -134,6 +137,7 @@ class AdjustPanel(QFrame):
             sharpen=self.sl_sharpen.value(),
             smooth=self._smooth,
             denoise=self.sl_denoise.value(), subject=self.sl_subject.value(), skin=self.sl_skin.value(),
+            sky=self.sl_sky.value(),
             low=self._levels[0], high=self._levels[1], keep_shadows=self._levels[2],
         )
 
@@ -151,6 +155,7 @@ class AdjustPanel(QFrame):
             self.sl_denoise.setValue(p.denoise)
             self.sl_subject.setValue(p.subject)
             self.sl_skin.setValue(p.skin)
+            self.sl_sky.setValue(p.sky)
             self._gains = (p.gain_r, p.gain_g, p.gain_b)
             self._levels = (p.low, p.high, p.keep_shadows)
             self.chk_auto.setChecked(p.auto)
@@ -167,6 +172,7 @@ class AdjustPanel(QFrame):
         self.lb_denoise.setText(f"{self.sl_denoise.value():d}")
         self.lb_subject.setText(f"{self.sl_subject.value():d}")
         self.lb_skin.setText(f"{self.sl_skin.value():d}")
+        self.lb_sky.setText(f"{self.sl_sky.value():d}")
         t = self.sl_temperature.value()
         self.lb_temperature.setText(("ấm " if t > 0 else "lạnh " if t < 0 else "") + f"{abs(t)}" if t else "0")
 

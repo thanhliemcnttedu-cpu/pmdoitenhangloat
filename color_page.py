@@ -390,10 +390,11 @@ class ColorPage(QWidget):
         self.extra_boxes = {}
         for key, text, tip in (("skin", "Da mịn", "Làm mịn da trên các khuôn mặt máy tìm thấy; mắt, môi, tóc vẫn nét."),
                                ("subject", "Sáng người", "Làm sáng riêng người trong ảnh, nền gần như giữ nguyên."),
-                               ("denoise", "Khử nhiễu", "Khử nhiễu màu và hạt nhiễu, giữ đường nét.")):
+                               ("denoise", "Khử nhiễu", "Khử nhiễu màu và hạt nhiễu, giữ đường nét."),
+                               ("sky", "Trời xanh", "Ảnh ngoài trời có bầu trời trắng xóa: nhuộm trời thành xanh. Ảnh không có bầu trời thì giữ nguyên.")):
             box = QCheckBox(text)
             box.setToolTip(tip + "\nDùng cho nút «Làm đều» và «Máy tự chỉnh tối ưu các ảnh đã chọn».")
-            box.setChecked(vision_ready)
+            box.setChecked(vision_ready and key != "sky")      # trời xanh là lựa chọn thêm, mặc định tắt
             box.setEnabled(vision_ready)
             extras.addWidget(box, len(self.extra_boxes) // 2, len(self.extra_boxes) % 2)
             self.extra_boxes[key] = box

@@ -79,6 +79,45 @@ class VisionTests(unittest.TestCase):
         self.assertLess(abs(int(out[380, 580, 0]) - 90), 4)        # góc xa gần như giữ nguyên
         self.assertIs(vision.light_subject(bgr, 60, []), bgr)      # không có mặt: không đổi gì
 
+    def _outdoor(self):
+        """Ảnh ngoài trời giả: nửa trên trời trắng, nửa dưới sân tối có hoa văn, một mảng trắng không chạm mép trên."""
+        np = vision.np
+        rnd = np.random.default_rng(5)
+        bgr = np.full((600, 900, 3), 245, np.uint8)
+        bgr[300:] = rnd.integers(40, 120, (300, 900, 3), dtype=np.uint8)
+        bgr[420:520, 300:500] = 250                                 # áo trắng, tường trắng ở dưới: không phải trời
+        return bgr
+
+    def test_blue_sky_tints_only_the_sky(self):
+        bgr = self._outdoor()
+        out = vision.blue_sky(bgr, 70)
+        b, g, r = (int(x) for x in out[60, 450])
+        self.assertGreater(b - r, 40)                               # trời đã xanh: kênh lam hơn hẳn kênh đỏ
+        self.assertEqual(out[470, 400].tolist(), [250, 250, 250])   # mảng trắng phía dưới giữ nguyên
+        self.assertTrue((out[350:400] == bgr[350:400]).all())       # sân giữ nguyên
+        self.assertEqual(out.shape, bgr.shape)
+
+    def test_already_blue_sky_gets_deeper_and_clouds_stay_white(self):
+        np, cv2 = vision.np, vision.cv2
+        bgr = np.zeros((600, 900, 3), np.uint8)
+        bgr[:320] = (205, 160, 110)                                 # trời xanh nhạt (BGR)
+        cv2.circle(bgr, (450, 150), 70, (250, 250, 250), -1)        # một đám mây trắng
+        bgr[320:] = np.random.default_rng(4).integers(40, 120, (280, 900, 3), dtype=np.uint8)
+        out = vision.blue_sky(bgr, 70)
+        before, after = bgr[40, 100].astype(int), out[40, 100].astype(int)
+        self.assertGreater(after[0] - after[2], before[0] - before[2] + 15)     # xanh đậm hơn
+        self.assertEqual(out[150, 450].tolist(), [250, 250, 250])               # mây vẫn trắng
+        self.assertTrue((out[380:] == bgr[380:]).all())
+
+    def test_blue_sky_leaves_photo_without_sky_alone(self):
+        np = vision.np
+        indoor = np.random.default_rng(2).integers(30, 140, (400, 600, 3), dtype=np.uint8)
+        self.assertIs(vision.blue_sky(indoor, 80), indoor)
+        p = adjust.params_from_dict(adjust.params_to_dict(adjust.AdjustParams(sky=65)))
+        self.assertEqual(p.sky, 65)
+        self.assertFalse(p.is_identity())
+        self.assertIn("trời xanh", adjust.describe(p))
+
     def test_params_survive_save_and_describe(self):
         p = adjust.params_from_dict(adjust.params_to_dict(adjust.AdjustParams(denoise=30, skin=45, subject=35)))
         self.assertEqual((p.denoise, p.skin, p.subject), (30, 45, 35))

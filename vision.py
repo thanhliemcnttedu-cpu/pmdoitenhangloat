@@ -260,9 +260,90 @@ def smooth_skin(bgr, amount: int, faces: list[dict]):
     return out
 
 
-def beautify(img: QImage, denoise_amount: int = 0, subject: int = 0, skin: int = 0) -> QImage:
-    """Áp khử nhiễu, sáng chủ thể, da mịn cho một QImage RGB32. Không có OpenCV thì trả lại ảnh cũ."""
-    if not available() or not (denoise_amount or subject or skin):
+def sky_mask(bgr):
+    """Mặt nạ bầu trời 0..1 (float32, cỡ ảnh): vùng sáng, ít màu hoặc xanh lam, mịn, nối với mép trên ảnh."""
+    h, w = bgr.shape[:2]
+    k = 640.0 / max(h, w)
+    small = cv2.resize(bgr, (max(1, round(w * k)), max(1, round(h * k))), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    hh, ss, vv = hsv[..., 0].astype(np.int32), hsv[..., 1].astype(np.int32), hsv[..., 2].astype(np.int32)
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    edge = cv2.GaussianBlur(cv2.absdiff(gray, cv2.GaussianBlur(gray, (0, 0), 2)), (0, 0), 2)
+    pale = (vv > 175) & (ss < 55)                                   # trời trắng, mây
+    blue = (vv > 110) & (hh > 88) & (hh < 132) & (ss < 200)         # trời đã xanh sẵn
+    cand = ((pale | blue) & (edge < 7)).astype(np.uint8)
+    cand = cv2.morphologyEx(cand, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(cand, connectivity=8)
+    top = set(np.unique(lab[: max(2, small.shape[0] // 50)])) - {0}
+    keep = np.zeros_like(cand)
+    for i in top:
+        if stats[i, cv2.CC_STAT_AREA] >= cand.size * 0.004:
+            keep[lab == i] = 1
+    if keep.mean() < 0.01:
+        return None
+    # lấy thêm các khe trời nhỏ giữa tán lá, nằm sát vùng trời đã nhận
+    near = cv2.dilate(keep, np.ones((45, 45), np.uint8))
+    keep = np.maximum(keep, (cand & near & (pale.astype(np.uint8) | blue.astype(np.uint8))))
+    rows = np.where(keep.any(axis=1))[0]
+    blue_part = float(((keep > 0) & blue & (ss > 40)).sum()) / max(1, int(keep.sum()))   # phần trời đã xanh sẵn
+    # nới mặt nạ ra sát mép cây, mái nhà (bước nhuộm tự loại điểm tối hoặc có màu) để không còn viền trắng
+    keep = cv2.dilate(keep, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)))
+    soft = cv2.GaussianBlur(keep.astype(np.float32), (0, 0), 2.0)
+    return soft, int(rows.max()) / small.shape[0], blue_part
+
+def blue_sky(bgr, amount):
+    """Làm bầu trời xanh hơn.
+
+    Trời trắng xóa: nhuộm xanh, đậm ở trên, nhạt dần về chân trời. Trời đã xanh sẵn: làm đậm theo công thức
+    quen dùng khi chỉnh ảnh bầu trời (giảm vùng sáng, tăng bão hòa, bớt ấm), mây vẫn trắng.
+    """
+    res = sky_mask(bgr)
+    if res is None or amount <= 0:
+        return bgr
+    soft, bottom, blue_part = res
+    rich = blue_part > 0.4
+    h, w = bgr.shape[:2]
+    out = bgr.copy()
+    a = min(100, amount) / 100.0
+    top_c = np.array([226, 166, 104], np.float32)       # BGR xanh đậm phía trên
+    low_c = np.array([242, 218, 186], np.float32)      # BGR xanh nhạt gần chân trời
+    step = 512
+    for y0 in range(0, h, step):
+        y1 = min(h, y0 + step)
+        part = out[y0:y1].astype(np.float32)
+        ys0, ys1 = y0 * soft.shape[0] / h, y1 * soft.shape[0] / h
+        i0, i1 = max(0, int(ys0) - 1), min(soft.shape[0], int(ys1) + 2)
+        strip = cv2.resize(soft[i0:i1], (w, round((i1 - i0) * h / soft.shape[0])), interpolation=cv2.INTER_LINEAR)
+        off = y0 - round(i0 * h / soft.shape[0])
+        m = strip[off:off + (y1 - y0)]
+        if m.shape[0] < y1 - y0:
+            m = np.pad(m, ((0, y1 - y0 - m.shape[0]), (0, 0)), mode="edge")
+        if m.max() < 0.02:
+            continue
+        # chỉ những điểm thật sự sáng và ít màu mới bị nhuộm: lá cây, dây điện, mái nhà đứng ngoài
+        mx = part.max(axis=2); mn = part.min(axis=2)
+        bright = np.clip((mx - 150) / 50.0, 0, 1) * np.clip(1 - (mx - mn - 40) / 50.0, 0, 1)
+        bluish = np.clip((part[..., 0] - part[..., 2] - 8) / 30.0, 0, 1) * np.clip((mx - 100) / 40.0, 0, 1)
+        if rich:
+            mm = (m * bluish * a)[..., None]
+            gray = part.mean(axis=2, keepdims=True)
+            deep = (gray + (part - gray) * 1.45) * 0.90          # bão hòa tăng, vùng sáng giảm
+            deep[..., 0] *= 1.03                                 # bớt ấm: thêm chút lam, bớt chút đỏ
+            deep[..., 2] *= 0.96
+            out[y0:y1] = np.clip(part * (1 - mm) + deep * mm, 0, 255).astype(np.uint8)
+            continue
+        m = m * np.maximum(bright, bluish) * a
+        t = (np.arange(y0, y1, dtype=np.float32) / max(1.0, bottom * h)).clip(0, 1)[:, None, None] ** 0.8
+        col = top_c * (1 - t) + low_c * t
+        lum = (mx / 255.0)[..., None]
+        tinted = col * (0.80 + 0.20 * lum) + (lum - 0.92).clip(0, 1) * 255 * 0.9     # mây rất sáng vẫn trắng
+        out[y0:y1] = np.clip(part * (1 - m[..., None]) + tinted * m[..., None], 0, 255).astype(np.uint8)
+    return out
+
+
+def beautify(img: QImage, denoise_amount: int = 0, subject: int = 0, skin: int = 0, sky: int = 0) -> QImage:
+    """Áp khử nhiễu, sáng chủ thể, da mịn, trời xanh cho một QImage RGB32. Không có OpenCV thì trả lại ảnh cũ."""
+    if not available() or not (denoise_amount or subject or skin or sky):
         return img
     bgr = to_bgr(img)
     faces = faces_of(img, bgr) if (subject or skin) else []
@@ -272,4 +353,6 @@ def beautify(img: QImage, denoise_amount: int = 0, subject: int = 0, skin: int =
         bgr = light_subject(bgr, subject, faces)
     if skin:
         bgr = smooth_skin(bgr, skin, faces)
+    if sky:
+        bgr = blue_sky(bgr, sky)
     return from_bgr(bgr)

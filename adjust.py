@@ -39,6 +39,7 @@ class AdjustParams:
     denoise: int = 0         # 0 .. 100: khử nhiễu (nhiễu màu và hạt), giữ đường nét
     skin: int = 0            # 0 .. 100: da mịn, chỉ trên khuôn mặt tìm thấy
     subject: int = 0         # 0 .. 100: làm sáng riêng người (quanh khuôn mặt và thân)
+    sky: int = 0             # 0 .. 100: nhuộm xanh bầu trời trắng (chỉ khi máy nhận ra bầu trời)
 
     def is_identity(self) -> bool:
         return (self.brightness == 0 and self.contrast == 0 and abs(self.gamma - 1.0) < 1e-3
@@ -46,7 +47,7 @@ class AdjustParams:
                 and abs(self.gain_r - 1.0) < 1e-3 and abs(self.gain_g - 1.0) < 1e-3
                 and abs(self.gain_b - 1.0) < 1e-3 and not self.auto
                 and self.sharpen == 0 and self.smooth == 0 and self.low == 0 and self.high == 255
-                and self.denoise == 0 and self.skin == 0 and self.subject == 0)
+                and self.denoise == 0 and self.skin == 0 and self.subject == 0 and self.sky == 0)
 
 
 def params_to_dict(p: AdjustParams) -> dict:
@@ -72,6 +73,7 @@ def params_from_dict(data: dict | None) -> AdjustParams:
     p.denoise = max(0, min(100, int(p.denoise)))
     p.skin = max(0, min(100, int(p.skin)))
     p.subject = max(0, min(100, int(p.subject)))
+    p.sky = max(0, min(100, int(p.sky)))
     p.keep_shadows = bool(p.keep_shadows)
     p.low = max(0, min(120, int(p.low)))
     p.high = max(p.low + 1, min(255, int(p.high)))
@@ -260,7 +262,7 @@ def auto_params(img: QImage) -> AdjustParams:
 # nhưng 2-6% điểm bị cháy trắng). Lấy gần gu đó, dừng ở mức vùng sáng chưa cháy.
 TARGET_MEAN = 145.0      # mức sáng chung (0..255) mà mọi ảnh được đưa về
 TARGET_CHROMA = 66.0     # độ tươi màu chung
-EXTRAS = {"denoise": 30, "subject": 35, "skin": 45}   # mức mặc định của ba ô làm đẹp thêm
+EXTRAS = {"denoise": 30, "subject": 35, "skin": 45, "sky": 65}   # mức mặc định của ba ô làm đẹp thêm
 GROUP_NAMES = {"dark": "tối", "bright": "cháy sáng", "flat": "nhạt màu", "ok": "ổn"}
 
 
@@ -472,11 +474,11 @@ def apply_adjust(img: QImage, p: AdjustParams, on_detail=None) -> QImage:
         alpha = img.convertToFormat(QImage.Format.Format_Alpha8)
     out = _apply_luts(img.convertToFormat(_RGB32), *tables)
 
-    if on_detail is not None and (p.saturation or p.sharpen or p.smooth or p.denoise or p.skin or p.subject):
+    if on_detail is not None and (p.saturation or p.sharpen or p.smooth or p.denoise or p.skin or p.subject or p.sky):
         on_detail()
-    if p.denoise or p.skin or p.subject:
+    if p.denoise or p.skin or p.subject or p.sky:
         import vision
-        out = vision.beautify(out, p.denoise, p.subject, p.skin)
+        out = vision.beautify(out, p.denoise, p.subject, p.skin, p.sky)
     gray = None
     if p.saturation:
         gray = out.convertToFormat(QImage.Format.Format_Grayscale8).convertToFormat(_RGB32)
@@ -549,6 +551,8 @@ def describe(p: AdjustParams) -> str:
         parts.append(f"sáng chủ thể {p.subject}")
     if p.skin:
         parts.append(f"da mịn {p.skin}")
+    if p.sky:
+        parts.append(f"trời xanh {p.sky}")
     return " · ".join(parts) if parts else "giữ nguyên"
 
 

@@ -1415,7 +1415,7 @@ class MainWindow(QMainWindow):
             self._place_toast()
 
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 
 
 def main():
