@@ -72,6 +72,7 @@ class StampWorker(QThread):
     """Đóng dấu hàng loạt ảnh, chạy nền để giao diện không bị đứng."""
 
     progress = Signal(int, int)
+    current = Signal(str, int, int)   # đường dẫn ảnh đang làm, thứ tự, tổng số
     completed = Signal(list)          # danh sách (tên file, thành công, thông báo)
 
     def __init__(self, files: list[str], cfg, out_dir: str, suffix: str,
@@ -94,6 +95,7 @@ class StampWorker(QThread):
             if self._cancel:
                 results.append((os.path.basename(src), False, "Đã hủy"))
                 continue
+            self.current.emit(src, i, total)
             stem, ext = os.path.splitext(os.path.basename(src))
             dest = os.path.join(self.out_dir, f"{stem}{self.suffix}{ext}")
             file_cfg = stamp.with_override(self.cfg, self.overrides.get(src))
@@ -111,6 +113,7 @@ class CropWorker(QThread):
     """Cắt hàng loạt ảnh về cùng tỷ lệ, chạy nền để giao diện không bị đứng."""
 
     progress = Signal(int, int)
+    current = Signal(str, int, int)   # đường dẫn ảnh đang làm, thứ tự, tổng số
     completed = Signal(list)          # danh sách (tên file, thành công, thông báo)
 
     def __init__(self, files: list[str], params: dict, out_dir: str, suffix: str):
@@ -130,6 +133,7 @@ class CropWorker(QThread):
             if self._cancel:
                 results.append((os.path.basename(src), False, "Đã hủy"))
                 continue
+            self.current.emit(src, i, total)
             stem, ext = os.path.splitext(os.path.basename(src))
             dest = os.path.join(self.out_dir, f"{stem}{self.suffix}{ext}")
             # Ảnh có vùng riêng dùng vùng của nó; ảnh khác dùng vùng mặc định
@@ -169,17 +173,20 @@ class ColorWorker(QThread):
     """Xuất ảnh đã chỉnh màu bằng vài luồng song song, mỗi ảnh với đúng bộ chỉnh của nó.
 
     auto_each=True: không dùng params_map, mỗi ảnh được máy phân tích và chỉnh riêng.
+    match=mức sáng chung: mỗi ảnh được chỉnh để cả bộ về cùng mức sáng và độ tươi màu.
     """
 
     progress = Signal(int, int)
     item_done = Signal(str, bool)     # đường dẫn ảnh nguồn, thành công
     completed = Signal(list)          # danh sách (tên file, thành công, thông báo) theo thứ tự files
+    stage = Signal(str, int)          # đường dẫn ảnh nguồn, bước đang làm (chỉ số trong adjust.STAGES)
+    report = Signal(str, bool, object)  # đường dẫn ảnh nguồn, thành công, số đo trước/sau hoặc {"error": ...}
 
     def __init__(self, files: list[str], params_map: dict[str, dict], out_dir: str, suffix: str,
-                 auto_each: bool = False):
+                 auto_each: bool = False, match: float | None = None, extras: dict | None = None):
         super().__init__()
         self.files, self.params_map, self.out_dir, self.suffix = files, params_map, out_dir, suffix
-        self.auto_each = auto_each
+        self.auto_each, self.match, self.extras = auto_each, match, extras
         self._cancel = False
 
     def cancel(self) -> None:
@@ -193,10 +200,13 @@ class ColorWorker(QThread):
         stem, ext = os.path.splitext(name)
         dest = os.path.join(self.out_dir, f"{stem}{self.suffix}{ext}")
         params = None if self.auto_each else params_from_dict(self.params_map.get(src))
+        info: dict = {}
         try:
-            ok, msg = export_adjusted(src, dest, params)
+            ok, msg = export_adjusted(src, dest, params, match=self.match, extras=self.extras,
+                                      on_step=lambda i: self.stage.emit(src, i), report=info)
         except (OSError, MemoryError) as exc:
             ok, msg = False, str(exc) or "Thiếu bộ nhớ"
+        self.report.emit(src, ok, info if ok else {"error": msg})
         return name, ok, msg
 
     def run(self):
@@ -213,10 +223,52 @@ class ColorWorker(QThread):
         self.completed.emit([results[src] for src in self.files])
 
 
+class CullWorker(QThread):
+    """Phân tích ảnh để lọc: độ nét, chữ ký (tìm ảnh chụp liên tiếp), sáng tối, mắt nhắm; kèm ảnh thu nhỏ."""
+
+    item = Signal(int, str, object, object)   # số thế hệ, đường dẫn, số đo (None nếu lỗi), ảnh thu nhỏ
+    completed = Signal(int)
+
+    def __init__(self, gen: int, files: list[str], thumb: int):
+        super().__init__()
+        self.gen, self.files, self.thumb = gen, files, thumb
+        self._cancel = False
+
+    def cancel(self) -> None:
+        self._cancel = True
+
+    def _one(self, path: str):
+        from PySide6.QtCore import Qt
+
+        import cull
+        if self._cancel:
+            return path, None, None
+        try:
+            img = cull.read_small(path)
+            if img.isNull():
+                return path, None, None
+            info = cull.analyse_image(img)
+            info.update(cull.eye_check(path))
+        except (OSError, MemoryError):
+            return path, None, None
+        return path, info, img.scaled(self.thumb, self.thumb, Qt.AspectRatioMode.KeepAspectRatio,
+                                      Qt.TransformationMode.SmoothTransformation)
+
+    def run(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(_worker_count()) as pool:
+            for path, info, thumb in pool.map(self._one, self.files):
+                if self._cancel:
+                    continue
+                self.item.emit(self.gen, path, info, thumb)
+        if not self._cancel:
+            self.completed.emit(self.gen)
+
+
 class ThumbWorker(QThread):
     """Đọc ảnh thu nhỏ cho lưới ảnh (JPEG được giải mã thẳng ở cỡ nhỏ nên rất nhanh)."""
 
-    ready = Signal(int, str, object)  # số thế hệ, đường dẫn, QImage
+    ready = Signal(int, str, object, str)  # số thế hệ, đường dẫn, QImage, nhóm sáng tối (adjust.classify)
 
     def __init__(self, gen: int, files: list[str], size: int):
         super().__init__()
@@ -229,6 +281,8 @@ class ThumbWorker(QThread):
     def run(self):
         from PySide6.QtCore import QSize, Qt
         from PySide6.QtGui import QImageReader
+
+        from adjust import classify, photo_stats
         for path in self.files:
             if self._cancel:
                 return
@@ -240,4 +294,4 @@ class ThumbWorker(QThread):
                                                  Qt.AspectRatioMode.KeepAspectRatio))
             img = reader.read()
             if not img.isNull():
-                self.ready.emit(self.gen, path, img)
+                self.ready.emit(self.gen, path, img, classify(photo_stats(img)))

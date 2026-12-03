@@ -1063,6 +1063,7 @@ class StampPage(QWidget):
         self._last_out = out_dir
         self.worker = StampWorker(files, cfg, out_dir, suffix, overrides=overrides)
         self.worker.progress.connect(self._on_progress)
+        self.worker.current.connect(self._on_current)
         self.worker.completed.connect(self._on_done)
         self._set_busy(True)
         self.worker.start()
@@ -1077,6 +1078,12 @@ class StampPage(QWidget):
     def _on_progress(self, done: int, total: int):
         self.progress.setRange(0, max(total, 1))
         self.progress.setValue(done)
+
+    def _on_current(self, path: str, index: int, total: int):
+        self.progress.setTextVisible(True)
+        self.progress.setMinimumHeight(22)
+        self.progress.setFormat(f"Đang đóng dấu ảnh {index}/{total} · {(index - 1) * 100 // max(total, 1)}% · "
+                                f"{os.path.basename(path)}: chèn chữ và logo")
 
     def _cancel(self):
         if self.worker:
@@ -1094,6 +1101,15 @@ class StampPage(QWidget):
             msg += f" · lỗi {len(fail)}"
         if cancelled:
             msg += f" · đã hủy {cancelled}"
+        if ok:
+            msg += f" · lưu tại {self._last_out}"
+        self.progress.setVisible(True)               # giữ lại kết quả trên thanh dưới
+        self.progress.setRange(0, max(len(results), 1))
+        self.progress.setValue(len(ok))
+        self.progress.setTextVisible(True)
+        self.progress.setMinimumHeight(22)
+        self.progress.setFormat(msg)
+        self.progress.setToolTip(msg + "\nGiữ chất lượng cao (JPEG 100), ảnh gốc không bị thay đổi.")
         self.toast.emit(msg)
         if fail:
             lines = [f"• {name}: {why}" for name, _, why in fail[:12]]

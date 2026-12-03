@@ -2,7 +2,8 @@
 và chế độ tự động phân tích ảnh như một nhiếp ảnh gia.
 
 Nguyên tắc:
-- Chỉ dùng Qt và Python thuần, không thêm thư viện.
+- Phần màu cơ bản chỉ dùng Qt và Python thuần. Khử nhiễu, da mịn, sáng chủ thể dùng OpenCV (vision.py);
+  máy không có OpenCV thì ba mục này được bỏ qua.
 - Sáng, tương phản, gamma, cân bằng trắng và nhiệt độ là bảng tra 256 giá trị cho từng kênh
   (bytes.translate, rất nhanh).
 - Bão hòa và độ nét dùng phép vẽ chồng của Qt (chạy bằng mã máy, không duyệt từng điểm ảnh
@@ -31,13 +32,21 @@ class AdjustParams:
     gain_b: float = 1.0
     auto: bool = False       # tự tính sáng/tương phản/gamma cho từng ảnh theo chính ảnh đó
     sharpen: int = 0         # 0 .. 100: làm nét (unsharp mask)
+    smooth: int = 0          # 0 .. 100: làm mịn nhẹ (dịu hạt nhiễu, da mềm hơn)
+    low: int = 0             # mức đen và mức trắng được kéo về 0 và 255 (chế độ làm đều đặt)
+    high: int = 255
+    keep_shadows: bool = False   # khi hạ sáng (gamma < 1): chủ yếu hạ vùng sáng, giữ chi tiết vùng tối
+    denoise: int = 0         # 0 .. 100: khử nhiễu (nhiễu màu và hạt), giữ đường nét
+    skin: int = 0            # 0 .. 100: da mịn, chỉ trên khuôn mặt tìm thấy
+    subject: int = 0         # 0 .. 100: làm sáng riêng người (quanh khuôn mặt và thân)
 
     def is_identity(self) -> bool:
         return (self.brightness == 0 and self.contrast == 0 and abs(self.gamma - 1.0) < 1e-3
                 and self.saturation == 0 and self.temperature == 0
                 and abs(self.gain_r - 1.0) < 1e-3 and abs(self.gain_g - 1.0) < 1e-3
                 and abs(self.gain_b - 1.0) < 1e-3 and not self.auto
-                and self.sharpen == 0)
+                and self.sharpen == 0 and self.smooth == 0 and self.low == 0 and self.high == 255
+                and self.denoise == 0 and self.skin == 0 and self.subject == 0)
 
 
 def params_to_dict(p: AdjustParams) -> dict:
@@ -59,21 +68,32 @@ def params_from_dict(data: dict | None) -> AdjustParams:
     p.gain_b = max(0.5, min(1.8, float(p.gain_b)))
     p.auto = bool(p.auto)
     p.sharpen = max(0, min(100, int(p.sharpen)))
+    p.smooth = max(0, min(100, int(p.smooth)))
+    p.denoise = max(0, min(100, int(p.denoise)))
+    p.skin = max(0, min(100, int(p.skin)))
+    p.subject = max(0, min(100, int(p.subject)))
+    p.keep_shadows = bool(p.keep_shadows)
+    p.low = max(0, min(120, int(p.low)))
+    p.high = max(p.low + 1, min(255, int(p.high)))
     return p
 
 
 def build_lut(brightness: int = 0, contrast: int = 0, gamma: float = 1.0,
-              low: int = 0, high: int = 255) -> bytes:
-    """Bảng 256 giá trị: kéo mức (low..high) -> gamma -> tương phản -> độ sáng."""
+              low: int = 0, high: int = 255, keep_shadows: bool = False) -> bytes:
+    """Bảng 256 giá trị: kéo mức (low..high) -> gamma -> tương phản -> độ sáng.
+
+    keep_shadows (chỉ khi gamma < 1): trộn gamma theo độ sáng của điểm ảnh, vùng tối gần như giữ nguyên.
+    """
     span = max(1, high - low)
     c = 1.0 + contrast / 100.0 * 1.5 if contrast >= 0 else 1.0 + contrast / 100.0 * 0.9
     shift = brightness * 255 / 100.0 * 0.6
     inv_gamma = 1.0 / max(gamma, 1e-3)
+    soft = keep_shadows and inv_gamma > 1.0
     table = bytearray(256)
     for v in range(256):
         x = (v - low) / span
         x = min(max(x, 0.0), 1.0)
-        x = x ** inv_gamma
+        x = x * (1.0 - x) + x ** (inv_gamma + 1.0) if soft else x ** inv_gamma
         y = (x * 255.0 - 128.0) * c + 128.0 + shift
         table[v] = max(0, min(255, round(y)))
     return bytes(table)
@@ -105,9 +125,14 @@ def _sample_pixels(img: QImage, size: int = 320) -> tuple[list[int], list[int], 
     if max(img.width(), img.height()) > size + 80:
         img = img.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio,
                          Qt.TransformationMode.FastTransformation)
+    r, g, b = _channels(img)
+    return list(r), list(g), list(b)
+
+
+def _channels(img: QImage) -> tuple[bytes, bytes, bytes]:
     rgb = img.convertToFormat(_RGB32)     # giữ biến: vùng nhớ phải còn sống khi đọc
     data = bytes(rgb.constBits())
-    return list(data[2::4]), list(data[1::4]), list(data[0::4])
+    return data[2::4], data[1::4], data[0::4]
 
 
 def sharpness(img: QImage) -> float | None:
@@ -230,6 +255,143 @@ def auto_params(img: QImage) -> AdjustParams:
     return p
 
 
+# ---------------------------------------------------------------- làm đều cả bộ ảnh
+# Hai mức dưới đây cân theo bộ ảnh người dùng tự chỉnh (17 ảnh trùng tên: sáng 107 -> 154, màu 44 -> 70,
+# nhưng 2-6% điểm bị cháy trắng). Lấy gần gu đó, dừng ở mức vùng sáng chưa cháy.
+TARGET_MEAN = 145.0      # mức sáng chung (0..255) mà mọi ảnh được đưa về
+TARGET_CHROMA = 66.0     # độ tươi màu chung
+EXTRAS = {"denoise": 30, "subject": 35, "skin": 45}   # mức mặc định của ba ô làm đẹp thêm
+GROUP_NAMES = {"dark": "tối", "bright": "cháy sáng", "flat": "nhạt màu", "ok": "ổn"}
+
+
+def _weighted(img: QImage) -> tuple[tuple, tuple]:
+    """Mẫu điểm ảnh của cả ảnh và của vùng giữa (nơi thường có chủ thể), mỗi phần là (R, G, B)."""
+    if max(img.width(), img.height()) > 400:
+        img = img.scaled(320, 320, Qt.AspectRatioMode.KeepAspectRatio,
+                         Qt.TransformationMode.FastTransformation)
+    w, h = img.width(), img.height()
+    centre = img.copy(w // 4, h // 4, max(1, w // 2), max(1, h // 2))
+    return _channels(img), _channels(centre)
+
+
+def _mean(parts: tuple, tables=None) -> float:
+    """Độ sáng trung bình, vùng giữa ảnh tính nặng gấp đôi; tables = bảng tra (R, G, B) nếu có."""
+    total = 0.0
+    for rgb in parts:
+        n = len(rgb[0]) or 1
+        if tables is None:
+            total += sum(map(sum, rgb)) / (3 * n)
+        else:
+            total += sum(sum(c.translate(t)) for c, t in zip(rgb, tables)) / (3 * n)
+    return total / len(parts)
+
+
+def photo_stats(img: QImage) -> dict:
+    """Số đo nhanh của một ảnh: mean (độ sáng, ưu tiên vùng giữa), clip (tỷ lệ điểm cháy trắng),
+    chroma (độ tươi màu). Dùng được với ảnh thu nhỏ."""
+    whole, centre = _weighted(img)
+    r, g, b = whole
+    n = len(r)
+    if not n:
+        return {"mean": 128.0, "clip": 0.0, "chroma": TARGET_CHROMA}
+    clip = sum(1 for x, y, z in zip(r, g, b) if x + y + z >= 744) / n
+    chroma = sum(max(x, y, z) - min(x, y, z) for x, y, z in zip(r, g, b)) / n
+    return {"mean": _mean((whole, centre)), "clip": clip, "chroma": chroma}
+
+
+def classify(stats: dict) -> str:
+    """Xếp ảnh vào nhóm: dark (tối), bright (cháy sáng), flat (nhạt màu), ok (ổn)."""
+    if stats["clip"] > 0.08 or stats["mean"] > 172:
+        return "bright"
+    if stats["mean"] < 96:
+        return "dark"
+    if 10 <= stats["chroma"] < 36:
+        return "flat"
+    return "ok"
+
+
+def _neutral_gains(r: bytes, g: bytes, b: bytes) -> list[float]:
+    """Cân bằng trắng chỉ dựa trên các điểm gần trung tính (tường, đường, áo trắng).
+
+    Cảnh toàn áo đồng phục xanh hay phông vàng sẽ không bị "khử" nhầm màu thật. Quá ít điểm trung tính
+    thì giữ nguyên màu.
+    """
+    sr = sg = sb = count = 0
+    for x, y, z in zip(r, g, b):
+        top = max(x, y, z)
+        if 60 <= top <= 240 and top - min(x, y, z) <= top * 0.22:
+            sr += x
+            sg += y
+            sb += z
+            count += 1
+    if count < len(r) * 0.04:
+        return [1.0, 1.0, 1.0]
+    avg = (sr + sg + sb) / 3
+    return [min(1.18, max(0.85, 1.0 + (avg / max(1, m) - 1.0) * 0.6)) for m in (sr, sg, sb)]
+
+
+def _tables(gamma: float, low: int, high: int, gains) -> list[bytes]:
+    base = build_lut(0, 0, gamma, low, high, True)
+    return [_gain_table(base, g) for g in gains]
+
+
+def match_params(img: QImage, target: float = TARGET_MEAN) -> tuple[AdjustParams, str]:
+    """Tính bộ chỉnh đưa ảnh về mức sáng chung `target` và độ tươi màu chung.
+
+    Ảnh tối được kéo sáng, ảnh cháy được hạ xuống, ảnh nhạt được làm tươi; trả về (bộ chỉnh, nhóm).
+    Vùng đã cháy trắng hẳn trong ảnh gốc không còn chi tiết để cứu, chỉ hạ được vùng xung quanh.
+    """
+    whole, centre = _weighted(img)
+    r, g, b = whole
+    n = len(r)
+    if not n:
+        return AdjustParams(), "ok"
+    stats = photo_stats(img)
+    group = classify(stats)
+    p = AdjustParams()
+    if stats["mean"] > target:               # ảnh vốn sáng (nắng gắt, phông sáng) không ép hẳn xuống: giữ độ trong
+        target += (stats["mean"] - target) * 0.2
+
+    gains = _neutral_gains(r, g, b)          # cân bằng trắng nhẹ
+    p.gain_r, p.gain_g, p.gain_b = (round(x, 3) for x in gains)
+
+    # mức đen, mức trắng: kéo vừa phải, không ép ảnh vốn dịu thành gắt
+    lum = sorted((x + y + z) // 3 for x, y, z in zip(r, g, b))
+    p.low = min(48, lum[int(n * 0.005)], int(sum(lum) / n * 0.3))   # ảnh gần một màu: không kéo thành đen
+    p.high = 255 if group == "bright" else max(208, lum[min(n - 1, int(n * 0.995))])
+
+    # tìm gamma để độ sáng (ưu tiên vùng giữa) về đúng mức chung
+    if _mean((whole, centre), _tables(1.0, p.low, p.high, gains)) > target:
+        p.low = min(p.low, 10)                # đang phải hạ sáng: không dìm thêm vùng tối
+    lo_g, hi_g = 0.3, 3.0
+    for _ in range(14):
+        mid = (lo_g + hi_g) / 2
+        if _mean((whole, centre), _tables(mid, p.low, p.high, gains)) < target:
+            lo_g = mid
+        else:
+            hi_g = mid
+    p.gamma = round((lo_g + hi_g) / 2, 3)
+    p.keep_shadows = p.gamma < 1.0
+
+    # độ tươi màu sau khi chỉnh sáng: đưa 70% quãng đường về mức chung
+    tables = _tables(p.gamma, p.low, p.high, gains)
+    r2, g2, b2 = (c.translate(t) for c, t in zip(whole, tables))
+    chroma = sum(max(x, y, z) - min(x, y, z) for x, y, z in zip(r2, g2, b2)) / n
+    if chroma >= 10:                     # ảnh gần như đen trắng thì giữ nguyên, không ép màu
+        sat = round((TARGET_CHROMA / chroma - 1.0) * 70)
+        top_sat = 25 if group == "bright" else 40
+        p.saturation = max(-10, min(top_sat, sat)) if abs(sat) > 4 else 0     # ảnh vốn tươi: chỉ dịu rất nhẹ
+
+    # độ nét; ảnh phải kéo sáng nhiều thì làm nét ít và làm mịn nhẹ để không nổi hạt nhiễu
+    edge = sharpness(img)
+    if edge is not None:
+        p.sharpen = 40 if edge < 1.5 else 25 if edge < 3.0 else 12 if edge < 5.0 else 0
+    if p.gamma > 1.5:
+        p.sharpen //= 2
+        p.denoise = 40                   # kéo sáng nhiều thì nhiễu vùng tối nổi lên: khử nhiễu
+    return p, group
+
+
 _RGB32 = QImage.Format.Format_RGB32
 _PLUS = QPainter.CompositionMode.CompositionMode_Plus
 SHARPEN_GAIN = 1.5      # sharpen=100 tương ứng mức unsharp 150%
@@ -265,10 +427,10 @@ def _push_away(img: QImage, ref: QImage, amount: float) -> QImage:
     return out
 
 
-def _blurred(img: QImage) -> QImage:
+def _blurred(img: QImage, k: float = 1.0) -> QImage:
     """Bản mờ nhẹ: thu nhỏ rồi phóng lại. Hệ số theo cỡ ảnh để xem trước giống ảnh xuất."""
     w, h = img.width(), img.height()
-    s = min(8.0, max(2.0, w / 600.0))
+    s = max(1.5, min(8.0, max(2.0, w / 600.0)) * k)
     small = img.scaled(max(1, round(w / s)), max(1, round(h / s)), Qt.AspectRatioMode.IgnoreAspectRatio,
                        Qt.TransformationMode.SmoothTransformation)
     return small.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio,
@@ -286,18 +448,18 @@ def _apply_luts(img: QImage, red: bytes, green: bytes, blue: bytes) -> QImage:
     return QImage(buf, width, height, width * 4, _RGB32).copy()
 
 
-def apply_adjust(img: QImage, p: AdjustParams) -> QImage:
+def apply_adjust(img: QImage, p: AdjustParams, on_detail=None) -> QImage:
     """Trả về ảnh đã chỉnh (bản sao, kích thước giữ nguyên)."""
     if p is None or p.is_identity():
         return img
-    low, high = 0, 255
+    low, high = p.low, p.high
     gamma = p.gamma
     if p.auto:
         auto = auto_params(img)
         low, high = auto._levels
         high = max(high, low + 1)
         gamma = max(gamma, auto.gamma)
-    base = build_lut(p.brightness, p.contrast, gamma, low, high)
+    base = build_lut(p.brightness, p.contrast, gamma, low, high, p.keep_shadows)
     tables = [_gain_table(base, g) for g in (p.gain_r, p.gain_g, p.gain_b)]
     if p.temperature:
         red_t, blue_t = temperature_luts(p.temperature)
@@ -310,6 +472,11 @@ def apply_adjust(img: QImage, p: AdjustParams) -> QImage:
         alpha = img.convertToFormat(QImage.Format.Format_Alpha8)
     out = _apply_luts(img.convertToFormat(_RGB32), *tables)
 
+    if on_detail is not None and (p.saturation or p.sharpen or p.smooth or p.denoise or p.skin or p.subject):
+        on_detail()
+    if p.denoise or p.skin or p.subject:
+        import vision
+        out = vision.beautify(out, p.denoise, p.subject, p.skin)
     gray = None
     if p.saturation:
         gray = out.convertToFormat(QImage.Format.Format_Grayscale8).convertToFormat(_RGB32)
@@ -334,6 +501,11 @@ def apply_adjust(img: QImage, p: AdjustParams) -> QImage:
                 qp.end()
             del blur
         out = _push_away(out, ref, boost + sharp)
+    if p.smooth:                              # làm mịn: pha một phần bản mờ rất nhẹ vào ảnh
+        qp = QPainter(out)
+        qp.setOpacity(p.smooth / 100.0 * 0.7)
+        qp.drawImage(0, 0, _blurred(out, 0.4))
+        qp.end()
 
     if alpha is not None:
         out = out.convertToFormat(QImage.Format.Format_ARGB32)
@@ -341,10 +513,66 @@ def apply_adjust(img: QImage, p: AdjustParams) -> QImage:
     return out
 
 
-def export_adjusted(src: str, dest: str, p: AdjustParams | None) -> tuple[bool, str]:
+STAGES = ("Đọc ảnh", "Phân tích ảnh", "Chỉnh sáng, tương phản, cân bằng trắng",
+          "Khử nhiễu, sáng chủ thể, da mịn, màu, độ nét",
+          "Ghi file chất lượng cao")
+
+
+def describe(p: AdjustParams) -> str:
+    """Kể bằng lời những chỉnh sửa trong một bộ thông số."""
+    parts = []
+    if p.gamma > 1.03:
+        parts.append(f"kéo sáng ×{p.gamma:.2f}")
+    elif p.gamma < 0.97:
+        parts.append("hạ vùng sáng" + (", giữ vùng tối" if p.keep_shadows else f" ×{p.gamma:.2f}"))
+    if p.brightness:
+        parts.append(f"độ sáng {p.brightness:+d}")
+    if p.contrast:
+        parts.append(f"tương phản {p.contrast:+d}")
+    if p.low or p.high < 255:
+        parts.append(f"mức đen/trắng {p.low}–{p.high}")
+    if p.auto:
+        parts.append("tự cân mức sáng riêng")
+    if max(abs(p.gain_r - 1), abs(p.gain_g - 1), abs(p.gain_b - 1)) > 0.02:
+        parts.append("cân bằng trắng")
+    if p.temperature:
+        parts.append(f"nhiệt độ {p.temperature:+d}")
+    if p.saturation:
+        parts.append(f"màu {p.saturation:+d}")
+    if p.sharpen:
+        parts.append(f"làm nét {p.sharpen}")
+    if p.smooth:
+        parts.append(f"làm mịn {p.smooth}")
+    if p.denoise:
+        parts.append(f"khử nhiễu {p.denoise}")
+    if p.subject:
+        parts.append(f"sáng chủ thể {p.subject}")
+    if p.skin:
+        parts.append(f"da mịn {p.skin}")
+    return " · ".join(parts) if parts else "giữ nguyên"
+
+
+def verdict(stats: dict) -> str:
+    """Nhận xét chất lượng ảnh sau khi chỉnh."""
+    if stats["clip"] > 0.10:
+        return f"Xem lại: còn {stats['clip'] * 100:.0f}% điểm trắng cháy"
+    if stats["mean"] < 96:
+        return "Xem lại: còn hơi tối"
+    if stats["mean"] > 180:
+        return "Xem lại: còn sáng gắt"
+    return "Đạt"
+
+
+def export_adjusted(src: str, dest: str, p: AdjustParams | None,
+                    match: float | None = None, on_step=None, report: dict | None = None,
+                    extras: dict | None = None) -> tuple[bool, str]:
     """Chỉnh màu một ảnh và ghi ra dest (giữ nguyên kích thước; JPEG chất lượng 100).
 
     p = None: tự phân tích và tự chỉnh riêng cho ảnh này (auto_enhance).
+    match = mức sáng chung: bỏ qua p, chỉnh để ảnh về đúng mức sáng và độ tươi màu chung (match_params).
+    extras = {"denoise", "subject", "skin"}: mức làm đẹp thêm cho hai chế độ máy tự tính (match, p = None).
+    Ảnh ra không bao giờ kém nét hơn ảnh gốc: nếu đo thấy mềm hơn thì làm nét bù.
+    on_step(i) được gọi khi bắt đầu bước STAGES[i]; report (nếu có) nhận số đo trước và sau.
     """
     import os
 
@@ -352,12 +580,45 @@ def export_adjusted(src: str, dest: str, p: AdjustParams | None) -> tuple[bool, 
 
     from stamp import load_image
 
+    step = on_step or (lambda i: None)
+    step(0)
     img = load_image(src)
     if img is None:
         return False, "Không đọc được ảnh"
-    if p is None:
+    step(1)
+    if match is not None:
+        p = match_params(img, match)[0]
+    elif p is None:
         p = auto_enhance(img)[0]
-    result = apply_adjust(img, p)
+    else:
+        extras = None
+    if extras:
+        even = None
+        if match is not None and extras.get("subject"):      # làm sáng người đẩy độ sáng lên: đo trên bản nhỏ
+            small = img.scaled(640, 640, Qt.AspectRatioMode.KeepAspectRatio,
+                               Qt.TransformationMode.SmoothTransformation)
+            even = photo_stats(apply_adjust(small, p))["mean"]
+        for key, value in extras.items():
+            setattr(p, key, max(getattr(p, key), int(value)))
+        if even:                                             # rồi bớt kéo sáng để cả bộ vẫn về đúng mức chung
+            from math import log
+            lifted = photo_stats(apply_adjust(small, p))["mean"]
+            if lifted > even + 1 and 1 < even < 254 and lifted < 254:
+                p.gamma = round(max(0.4, p.gamma * log(lifted / 255) / log(even / 255)), 3)
+                p.keep_shadows = p.gamma < 1.0
+    before = photo_stats(img) if report is not None else None
+    step(2)
+    result = apply_adjust(img, p, on_detail=lambda: step(3))
+    sharp_in, sharp_out = sharpness(img), sharpness(result)
+    if sharp_in and sharp_out and sharp_out < sharp_in:      # mềm hơn gốc (do khử nhiễu, da mịn): làm nét bù
+        result = apply_adjust(result, AdjustParams(sharpen=min(60, round((sharp_in / sharp_out - 1) * 150) + 6)))
+        sharp_out = sharpness(result)
+    if report is not None:
+        after = photo_stats(result)
+        report.update(out=dest, width=img.width(), height=img.height(), ops=describe(p), before=before["mean"],
+                      after=after["mean"], clip=after["clip"], verdict=verdict(after),
+                      sharp_in=sharp_in, sharp_out=sharp_out)
+    step(4)
     ext = os.path.splitext(dest)[1].lower()
     if ext in (".jpg", ".jpeg"):
         result = result.convertToFormat(QImage.Format.Format_RGB888)
@@ -367,4 +628,6 @@ def export_adjusted(src: str, dest: str, p: AdjustParams | None) -> tuple[bool, 
         writer.setQuality(100)
     if not writer.write(result):
         return False, writer.errorString() or "Không ghi được file"
+    if report is not None:
+        report["bytes"] = os.path.getsize(dest)
     return True, f"{img.width()}×{img.height()} px"

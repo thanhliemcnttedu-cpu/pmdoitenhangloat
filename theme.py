@@ -123,6 +123,11 @@ QLabel[role="section"] {
     font-weight: 700;
     color: $title;
 }
+QLabel[role="scope"] {
+    color: $accent;
+    font-size: 12px;
+    font-weight: 700;
+}
 QLabel[role="badge"] {
     background: $accent_soft;
     color: $accent;

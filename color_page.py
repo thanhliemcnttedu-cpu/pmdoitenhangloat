@@ -16,15 +16,16 @@ import time
 
 from PySide6.QtCore import QEvent, QPointF, QRect, QSize, QTimer, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPalette, QPen, QPixmap
-from PySide6.QtWidgets import (QApplication, QBoxLayout, QButtonGroup, QCheckBox, QFileDialog, QFrame, QHBoxLayout,
-                               QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QMessageBox,
-                               QProgressBar, QPushButton, QScrollArea, QSizePolicy, QStyle,
+from PySide6.QtWidgets import (QApplication, QBoxLayout, QButtonGroup, QCheckBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+                               QComboBox, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QMessageBox,
+                               QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider, QStackedWidget, QStyle,
                                QStyledItemDelegate, QVBoxLayout, QWidget)
 
 import stamp
-from adjust import (AdjustParams, apply_adjust, auto_enhance, params_from_dict,
-                    params_to_dict)
+from adjust import (EXTRAS, GROUP_NAMES, TARGET_MEAN, AdjustParams, apply_adjust, auto_enhance, match_params,
+                    params_from_dict, params_to_dict)
 from adjust_panel import AdjustPanel
+from run_view import RunView
 from workers import ColorWorker, ThumbWorker
 
 OUT_DIR_NAME = "anh_da_chinh_mau"
@@ -50,6 +51,14 @@ def _card(title: str = "") -> tuple[QFrame, QVBoxLayout]:
     return frame, lay
 
 
+def _scope(text: str) -> QLabel:
+    """Dòng nói rõ một chế độ tác động lên ảnh nào."""
+    lbl = QLabel("Áp dụng cho: " + text)
+    lbl.setProperty("role", "scope")
+    lbl.setWordWrap(True)
+    return lbl
+
+
 def _muted(text: str = "") -> QLabel:
     lbl = QLabel(text)
     lbl.setProperty("role", "muted")
@@ -70,9 +79,13 @@ def _placeholder() -> QIcon:
     return QIcon(pm)
 
 
-STATE_ROLE = Qt.ItemDataRole.UserRole + 1      # "" | "saved" | "done"
+STATE_ROLE = Qt.ItemDataRole.UserRole + 1      # "" | "saved" | "done" | "warn" (trang Lọc ảnh)
+GROUP_ROLE = Qt.ItemDataRole.UserRole + 2      # nhóm sáng tối: dark | bright | flat | ok
+FILTERS = (("", "Tất cả ảnh"), ("dark", "Ảnh tối"), ("bright", "Ảnh cháy sáng"), ("flat", "Ảnh nhạt màu"),
+           ("ok", "Ảnh sáng màu ổn"))
 ACCENT = QColor("#2563EB")
 GREEN = QColor("#16A34A")
+ORANGE = QColor("#EA580C")
 
 
 def _tick(qp: QPainter, box: QRect):
@@ -125,10 +138,15 @@ class ThumbDelegate(QStyledItemDelegate):
         if state:
             dot = QRect(option.rect.right() - 27, option.rect.top() + 10, 18, 18)
             qp.setPen(QPen(QColor("#FFFFFF"), 1.5))
-            qp.setBrush(GREEN if state == "done" else ACCENT)
+            qp.setBrush(GREEN if state == "done" else ORANGE if state == "warn" else ACCENT)
             qp.drawEllipse(dot)
             if state == "done":
                 _tick(qp, dot)
+            elif state == "warn":                       # dấu chấm than
+                qp.setPen(QPen(QColor("#FFFFFF"), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                c = dot.center()
+                qp.drawLine(c.x() + 1, c.y() - 4, c.x() + 1, c.y() + 1)
+                qp.drawPoint(c.x() + 1, c.y() + 5)
         text_rect = QRect(cell.left() + 2, area.bottom() + 3, cell.width() - 4, cell.bottom() - area.bottom() - 4)
         qp.setPen(option.palette.color(QPalette.ColorRole.Text))
         qp.setFont(option.font)
@@ -151,6 +169,20 @@ class ThumbDelegate(QStyledItemDelegate):
         return False
 
 
+class PreviewLabel(QLabel):
+    """Khung xem trước: báo vị trí chuột khi bấm hoặc kéo để dời vạch chia Gốc / Sau chỉnh."""
+
+    dragged = Signal(int)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.dragged.emit(int(event.position().x()))
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() & Qt.MouseButton.LeftButton:
+            self.dragged.emit(int(event.position().x()))
+
+
 class ColorPage(QWidget):
     toast = Signal(str)
 
@@ -166,11 +198,15 @@ class ColorPage(QWidget):
         self._items: dict[str, QListWidgetItem] = {}
         self._done: set[str] = set()
         self._mode = "edit"            # edit | confirm | busy | done
-        self._pending = ""             # "paste" | "auto" khi đang chờ xác nhận
+        self._pending = ""             # "paste" | "auto" | "match" khi đang chờ xác nhận
         self._base_path = ""
         self._base_img: QImage | None = None
         self._small: QImage | None = None
         self._small_key = None
+        self._after: QImage | None = None      # ảnh xem trước đã chỉnh (nhớ lại để kéo vạch chia mượt)
+        self._after_key = None
+        self._split = 0.5                      # vị trí vạch chia Gốc / Sau chỉnh (0..1)
+        self._previewing_match = False         # ảnh đang xem hiển thị kết quả "làm đều"
         self._last_out = ""
         self._started = 0.0
         self.saved: dict[str, dict] = self._load_saved()
@@ -251,6 +287,12 @@ class ColorPage(QWidget):
         row.addWidget(self.btn_none)
         lay.addLayout(row)
 
+        self.filter_box = QComboBox()
+        self.filter_box.setToolTip("Máy xếp ảnh theo sáng tối. Chọn một nhóm rồi bấm Chọn tất cả để chỉ tích nhóm đó.")
+        for key, text in FILTERS:
+            self.filter_box.addItem(text, key)
+        lay.addWidget(self.filter_box)
+
         self.file_list = QListWidget(objectName="thumbs")
         self.file_list.setViewMode(QListView.ViewMode.IconMode)
         self.file_list.setResizeMode(QListView.ResizeMode.Adjust)
@@ -272,7 +314,17 @@ class ColorPage(QWidget):
         return f
 
     def _center(self) -> QFrame:
-        f, lay = _card()
+        f, outer = _card()
+        self.centre_stack = QStackedWidget()          # 0: xem trước ảnh · 1: tiến độ và kết quả
+        outer.addWidget(self.centre_stack)
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(9)
+        self.centre_stack.addWidget(page)
+        self.run_view = RunView()
+        self.run_view.open_file.connect(self._open_file)
+        self.centre_stack.addWidget(self.run_view)
         head = QHBoxLayout()
         self.preview_title = QLabel("Xem trước")
         self.preview_title.setProperty("role", "section")
@@ -284,6 +336,8 @@ class ColorPage(QWidget):
             b = QPushButton(text, objectName="seg")
             b.setCheckable(True)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
+            if key == "split":
+                b.setToolTip("Kéo vạch chia trên ảnh sang trái hoặc phải để so ảnh gốc với ảnh sau chỉnh")
             self.view_group.addButton(b)
             self.view_buttons[key] = b
             head.addWidget(b)
@@ -293,7 +347,8 @@ class ColorPage(QWidget):
         self.info_label.setWordWrap(False)
         self.info_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         lay.addWidget(self.info_label)
-        self.preview = QLabel("Chọn thư mục ảnh ở cột bên trái để bắt đầu")
+        self.preview = PreviewLabel("Chọn thư mục ảnh ở cột bên trái để bắt đầu")
+        self.preview.dragged.connect(self._drag_split)
         self.preview.setProperty("role", "muted")
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview.setMinimumSize(190, 170)
@@ -312,11 +367,54 @@ class ColorPage(QWidget):
         v.setContentsMargins(0, 0, 4, 0)
         v.setSpacing(10)
 
+        import vision
+        vision_ready = vision.available()
+        f, lay = _card("Làm nhanh: đều sáng, đều màu")
+        lay.addWidget(_muted("Cách dễ nhất: tích ảnh ở cột trái rồi bấm nút xanh. Ảnh tối được kéo sáng, ảnh cháy "
+                             "sáng được hạ, ảnh nhạt được làm tươi."))
+        lay.addWidget(_scope("MỌI ẢNH ĐÃ TÍCH, máy tính riêng cho từng ảnh để cả bộ đều nhau."))
+        row = QHBoxLayout()
+        self.lb_target_name = QLabel("Mức sáng chung")
+        row.addWidget(self.lb_target_name)
+        self.sl_target = QSlider(Qt.Orientation.Horizontal)
+        self.sl_target.setRange(105, 175)
+        self.sl_target.setValue(round(TARGET_MEAN))
+        self.lb_target = QLabel(str(round(TARGET_MEAN)))
+        self.lb_target.setMinimumWidth(30)
+        row.addWidget(self.sl_target, 1)
+        row.addWidget(self.lb_target)
+        lay.addLayout(row)
+        extras = QGridLayout()
+        extras.setHorizontalSpacing(8)
+        extras.setVerticalSpacing(4)
+        self.extra_boxes = {}
+        for key, text, tip in (("skin", "Da mịn", "Làm mịn da trên các khuôn mặt máy tìm thấy; mắt, môi, tóc vẫn nét."),
+                               ("subject", "Sáng người", "Làm sáng riêng người trong ảnh, nền gần như giữ nguyên."),
+                               ("denoise", "Khử nhiễu", "Khử nhiễu màu và hạt nhiễu, giữ đường nét.")):
+            box = QCheckBox(text)
+            box.setToolTip(tip + "\nDùng cho nút «Làm đều» và «Máy tự chỉnh tối ưu các ảnh đã chọn».")
+            box.setChecked(vision_ready)
+            box.setEnabled(vision_ready)
+            extras.addWidget(box, len(self.extra_boxes) // 2, len(self.extra_boxes) % 2)
+            self.extra_boxes[key] = box
+        lay.addLayout(extras)
+        self.btn_try = QPushButton("Xem thử trên ảnh đang xem")
+        self.btn_try.setToolTip("Chỉ xem thử trên ảnh mẫu đang mở, chưa lưu và chưa xuất gì.")
+        lay.addWidget(self.btn_try)
+        self.btn_match = QPushButton("Làm đều các ảnh đã chọn", objectName="primary")
+        lay.addWidget(self.btn_match)
+        v.addWidget(f)
+
         f, lay = _card("2 · Chỉnh ảnh mẫu")
+        lay.addWidget(_scope("CHỈ ẢNH MẪU đang xem. Tích ảnh ở cột trái không làm các ảnh đó đổi theo."))
+        lay.addWidget(_muted("Muốn các ảnh đã tích đổi theo ảnh mẫu: làm tiếp mục 3 (lưu, sao chép) rồi mục 4 (dán) "
+                             "và bấm Xác nhận."))
         self.btn_auto = QPushButton("Tự động chỉnh tối ưu", objectName="primary")
         self.btn_auto.setToolTip("Máy tự tìm chỗ tối, ngả màu, nhạt màu, kém nét và chỉnh như nhiếp ảnh gia")
         lay.addWidget(self.btn_auto)
         self.chk_auto_pick = QCheckBox("Tự chỉnh ngay khi chọn ảnh mẫu")
+        self.chk_auto_pick.setToolTip("Bấm vào ảnh nào thì máy tự chỉnh thử ảnh đó để xem trước.\n"
+                                      "Chỉ là xem trước trên ảnh mẫu: chưa lưu, chưa áp cho ảnh khác.")
         self.chk_auto_pick.setChecked(True)
         lay.addWidget(self.chk_auto_pick)
         v.addWidget(f)
@@ -337,11 +435,21 @@ class ColorPage(QWidget):
         v.addWidget(f)
 
         f, lay = _card("4 · Áp dụng cho nhiều ảnh")
+        head = QLabel("Cách A · Giống ảnh mẫu")
+        head.setProperty("role", "badge")
+        lay.addWidget(head)
+        lay.addWidget(_scope("MỌI ẢNH ĐÃ TÍCH, tất cả dùng chung đúng bộ chỉnh của ảnh mẫu."))
         self.clip_label = _muted("Chưa sao chép chỉnh sửa nào.")
         lay.addWidget(self.clip_label)
         self.btn_paste = QPushButton("Dán chỉnh sửa của ảnh mẫu", objectName="primary")
         lay.addWidget(self.btn_paste)
-        self.btn_auto_each = QPushButton("Tự chỉnh riêng từng ảnh đã chọn")
+        head = QLabel("Cách B · Máy chỉnh riêng từng ảnh")
+        head.setProperty("role", "badge")
+        lay.addWidget(head)
+        lay.addWidget(_scope("MỌI ẢNH ĐÃ TÍCH, mỗi ảnh một bộ chỉnh riêng do máy tính."))
+        lay.addWidget(_muted("Không cần ảnh mẫu, không cần lưu hay sao chép. Khác «Làm đều»: không ép cả bộ về "
+                             "cùng một mức sáng."))
+        self.btn_auto_each = QPushButton("Máy tự chỉnh tối ưu các ảnh đã chọn")
         self.btn_auto_each.setToolTip("Không dùng ảnh mẫu: máy phân tích và chỉnh riêng cho từng ảnh đã tích.\n"
                                       "Hợp khi các ảnh sáng tối khác nhau nhiều.")
         lay.addWidget(self.btn_auto_each)
@@ -417,6 +525,11 @@ class ColorPage(QWidget):
         self.btn_copy.clicked.connect(self._copy)
         self.btn_paste.clicked.connect(lambda: self._ask_confirm("paste"))
         self.btn_auto_each.clicked.connect(lambda: self._ask_confirm("auto"))
+        self.btn_match.clicked.connect(lambda: self._ask_confirm("match"))
+        self.btn_try.clicked.connect(self._try_match)
+        self.sl_target.valueChanged.connect(lambda v: self.lb_target.setText(str(v)))
+        self.sl_target.sliderReleased.connect(lambda: self._try_match() if self._previewing_match else None)
+        self.filter_box.currentIndexChanged.connect(lambda *_: self._apply_filter())
         self.btn_cancel_paste.clicked.connect(self._leave_confirm)
         self.btn_confirm.clicked.connect(self._confirm_apply)
         self.btn_out.clicked.connect(self._pick_out)
@@ -480,8 +593,10 @@ class ColorPage(QWidget):
             self.file_list.addItem(item)
             self._items[path] = item
         self.file_list.blockSignals(False)
+        self.filter_box.setCurrentIndex(0)
         self.out_edit.setText(os.path.join(self.folder, OUT_DIR_NAME))
         self._refresh_all_items()
+        self._apply_filter()
         self._base_path, self._base_img, self._small_key = "", None, None
         self._start_thumbs([os.path.join(self.folder, n) for n in names])
         if self.file_list.count():
@@ -512,7 +627,7 @@ class ColorPage(QWidget):
             thread.finished.connect(lambda t=thread: self._old_threads.remove(t)
                                     if t in self._old_threads else None)
 
-    def _on_thumb(self, gen: int, path: str, img: QImage):
+    def _on_thumb(self, gen: int, path: str, img: QImage, group: str):
         item = self._items.get(path)
         if gen != self._thumb_gen or item is None:
             return
@@ -520,7 +635,22 @@ class ColorPage(QWidget):
                                            Qt.TransformationMode.SmoothTransformation)
         self.file_list.blockSignals(True)
         item.setIcon(QIcon(pm))
+        item.setData(GROUP_ROLE, group)
         self.file_list.blockSignals(False)
+        self._refresh_item(item)
+        self._apply_filter()
+
+    def _apply_filter(self):
+        """Ẩn ảnh ngoài nhóm đang lọc và ghi số ảnh của từng nhóm lên danh sách lọc."""
+        want = self.filter_box.currentData()
+        counts: dict[str, int] = {}
+        for i in range(self.file_list.count()):
+            item = self.file_list.item(i)
+            group = item.data(GROUP_ROLE) or ""
+            counts[group] = counts.get(group, 0) + 1
+            item.setHidden(bool(want) and group != want)
+        for i, (key, text) in enumerate(FILTERS):
+            self.filter_box.setItemText(i, f"{text} ({counts.get(key, 0) if key else self.file_list.count()})")
 
     def _shutdown(self):
         for t in [self._thumbs, self.worker, *self._old_threads]:
@@ -537,7 +667,9 @@ class ColorPage(QWidget):
         self.file_list.blockSignals(True)
         item.setText(os.path.splitext(name)[0])
         item.setData(STATE_ROLE, "done" if path in self._done else "saved" if path in self.saved else "")
-        item.setToolTip(name + ("\nĐã xuất ảnh đã chỉnh" if path in self._done
+        group = item.data(GROUP_ROLE)
+        item.setToolTip(name + (f"\nNhóm: ảnh {GROUP_NAMES[group]}" if group else "")
+                        + ("\nĐã xuất ảnh đã chỉnh" if path in self._done
                                 else "\nĐã lưu chỉnh sửa" if path in self.saved else ""))
         self.file_list.blockSignals(False)
 
@@ -549,7 +681,9 @@ class ColorPage(QWidget):
         state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
         self.file_list.blockSignals(True)
         for i in range(self.file_list.count()):
-            self.file_list.item(i).setCheckState(state)
+            item = self.file_list.item(i)
+            if not (checked and item.isHidden()):       # Chọn tất cả chỉ tích ảnh đang hiện theo bộ lọc
+                item.setCheckState(state)
         self.file_list.blockSignals(False)
         self._touch()
 
@@ -563,6 +697,7 @@ class ColorPage(QWidget):
 
     def _on_selection(self):
         path = self._current_path()
+        self._previewing_match = False
         if path and path != self._base_path:
             self._base_img = stamp.load_image(path)
             self._base_path, self._small_key = path, None
@@ -636,11 +771,19 @@ class ColorPage(QWidget):
             self.status.setText("✓ Đã lưu chỉnh sửa cho ảnh mẫu này.")
         else:
             self.status.setText("Ảnh chưa có chỉnh sửa.")
-        self.clip_label.setText(f"Đang giữ chỉnh sửa của ảnh mẫu: {_CLIP['name']}" if _CLIP
-                                else "Chưa sao chép chỉnh sửa nào.")
+        if _CLIP:
+            extra = (" Vì đang bật «Tự cân chỉnh theo từng ảnh», riêng mức sáng tối sẽ được tính lại cho từng ảnh."
+                     if _CLIP["params"].get("auto") else "")
+            self.clip_label.setText(f"Đang giữ chỉnh sửa của ảnh mẫu {_CLIP['name']}. Mọi ảnh đã tích sẽ nhận "
+                                    f"đúng các thông số này.{extra}")
+        else:
+            self.clip_label.setText("Chưa sao chép chỉnh sửa nào: làm mục 3 trước.")
+        self.btn_auto_each.setText(f"Máy tự chỉnh tối ưu {n} ảnh đã chọn" if n
+                                   else "Máy tự chỉnh tối ưu các ảnh đã chọn")
 
         busy = self._mode == "busy"
         editing = self._mode == "edit"
+        self.centre_stack.setCurrentIndex(1 if self._mode in ("busy", "done") else 0)
         self.left_panel.setEnabled(not busy)
         self.right_panel.setEnabled(editing or self._mode == "done")
         self.btn_auto.setEnabled(bool(path))
@@ -648,6 +791,9 @@ class ColorPage(QWidget):
         self.btn_copy.setEnabled(bool(path) and path in self.saved and not self._is_unsaved())
         self.btn_paste.setEnabled(_CLIP is not None and total > 0)
         self.btn_auto_each.setEnabled(total > 0)
+        self.btn_match.setText(f"Làm đều {n} ảnh đã chọn" if n else "Làm đều các ảnh đã chọn")
+        self.btn_match.setEnabled(total > 0)
+        self.btn_try.setEnabled(bool(path))
 
         confirm = self._mode == "confirm"
         done = self._mode == "done"
@@ -660,12 +806,17 @@ class ColorPage(QWidget):
         self.btn_done.setVisible(done)
         self.btn_next.setVisible(editing)
         if confirm:
-            what = (f"Dán chỉnh sửa của ảnh mẫu «{_CLIP['name']}»" if self._pending == "paste" and _CLIP
-                    else "Máy tự chỉnh riêng từng ảnh")
-            if n:
-                self.bar_label.setText(f"{what} cho {n} ảnh đang chọn?")
-            else:
+            if not n:
                 self.bar_label.setText("Chưa chọn ảnh nào: hãy tích ảnh ở cột trái hoặc bấm Chọn tất cả.")
+            elif self._pending == "match":
+                self.bar_label.setText(f"Cách C: làm đều độ sáng (mức {self.sl_target.value()}) và độ tươi màu cho "
+                                       f"{n} ảnh đang chọn, rồi xuất ảnh ra thư mục?")
+            elif self._pending == "paste" and _CLIP:
+                self.bar_label.setText(f"Cách A: dán thông số của ảnh mẫu «{_CLIP['name']}» cho {n} ảnh đang chọn "
+                                       "(giống ảnh mẫu), lưu thông số và xuất ảnh ra thư mục?")
+            else:
+                self.bar_label.setText(f"Cách B: máy phân tích và tự chỉnh riêng từng ảnh cho {n} ảnh đang chọn, "
+                                       "rồi xuất ảnh ra thư mục?")
             self.btn_confirm.setText(f"Xác nhận áp dụng cho {n} ảnh")
             self.btn_confirm.setEnabled(n > 0)
         elif editing:
@@ -734,6 +885,24 @@ class ColorPage(QWidget):
         self.toast.emit("Đã sao chép. Tích các ảnh cần áp dụng rồi bấm Dán chỉnh sửa của ảnh mẫu.")
         self._refresh_state()
 
+    def _try_match(self):
+        """Xem trước kết quả "làm đều" trên ảnh đang xem (chưa lưu, chưa xuất gì)."""
+        if self._base_img is None:
+            self.toast.emit("Hãy chọn một ảnh trước.")
+            return
+        p, group = match_params(self._base_img, float(self.sl_target.value()))
+        for key, value in self._extras().items():
+            setattr(p, key, max(getattr(p, key), value))
+        self.adjust_panel.set_params(p)
+        self._previewing_match = True
+        self._show_notes([f"Đang xem thử Cách C (nhóm: ảnh {GROUP_NAMES[group]}). Chưa lưu và chưa xuất gì"])
+        self._refresh_state()
+        self.schedule()
+
+    def _extras(self) -> dict:
+        """Mức da mịn, sáng người, khử nhiễu đang được tích ở thẻ Làm nhanh."""
+        return {key: EXTRAS[key] for key, box in self.extra_boxes.items() if box.isChecked()}
+
     # ------------------------------------------------------------------ dán và xác nhận
     def _ask_confirm(self, kind: str):
         if kind == "paste" and _CLIP is None:
@@ -765,8 +934,9 @@ class ColorPage(QWidget):
                                 "Hãy chọn thư mục khác hoặc thêm hậu tố để không ghi đè ảnh gốc.")
             return
         auto_each = self._pending == "auto"
+        match = float(self.sl_target.value()) if self._pending == "match" else None
         params_map = {}
-        if not auto_each:
+        if self._pending == "paste":
             # Ghi nhớ chỉnh sửa cho các ảnh được dán, rồi xuất ra
             params_map = {f: dict(_CLIP["params"]) for f in files}
             self.saved.update(params_map)
@@ -775,10 +945,16 @@ class ColorPage(QWidget):
         self._refresh_all_items()
         self._last_out = out_dir
         self._started = time.monotonic()
-        self.worker = ColorWorker(files, params_map, out_dir, suffix, auto_each=auto_each)
+        self.worker = ColorWorker(files, params_map, out_dir, suffix, auto_each=auto_each, match=match,
+                                  extras=self._extras() if (auto_each or match is not None) else None)
         self.worker.progress.connect(self._on_progress)
         self.worker.item_done.connect(self._on_item_done)
         self.worker.completed.connect(self._on_done)
+        title = {"match": "Làm đều sáng và màu", "auto": "Máy chỉnh riêng từng ảnh"}.get(
+            self._pending, "Dán chỉnh sửa của ảnh mẫu")
+        self.run_view.reset(len(files), title, out_dir)
+        self.worker.stage.connect(self.run_view.set_stage)
+        self.worker.report.connect(self.run_view.add_result)
         self._mode = "busy"
         self._refresh_state()
         self.progress.setRange(0, len(files))
@@ -810,30 +986,56 @@ class ColorPage(QWidget):
         if mode == "before":
             pm = QPixmap.fromImage(small)
         else:
-            pm = QPixmap.fromImage(apply_adjust(small, self.adjust_panel.params()))
+            params = self.adjust_panel.params()
+            after_key = (key, tuple(sorted(params_to_dict(params).items())))
+            if after_key != self._after_key:
+                self._after, self._after_key = apply_adjust(small, params), after_key
             if mode == "split":
-                self._draw_split(pm, small)
+                # vẽ lên một bản sao mới: QLabel bỏ qua setPixmap khi ảnh mới trùng khóa với ảnh đang hiện
+                shown = self._after.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied).copy()
+                self._draw_split(shown, small)
+                pm = QPixmap.fromImage(shown)
+            else:
+                pm = QPixmap.fromImage(self._after)
         self.preview.setPixmap(pm)
-        tag = {"before": "ảnh gốc", "after": "sau khi chỉnh", "split": "trái là ảnh gốc, phải là sau khi chỉnh"}[mode]
+        self.preview.setCursor(Qt.CursorShape.SplitHCursor if mode == "split" else Qt.CursorShape.ArrowCursor)
+        tag = {"before": "ảnh gốc", "after": "sau khi chỉnh",
+               "split": "kéo vạch chia sang trái, phải để so ảnh gốc với ảnh sau chỉnh"}[mode]
         self.preview_title.setText(os.path.basename(path))
         self.preview_title.setToolTip(f"Ảnh mẫu: {path}")
         self.info_label.setText(f"Ảnh mẫu · {w} × {h} px · {tag}")
 
-    @staticmethod
-    def _draw_split(pm: QPixmap, before: QImage):
+    def _draw_split(self, pm: QImage, before: QImage):
+        """Trái vạch chia là ảnh gốc, phải là ảnh sau chỉnh; vạch chia kéo được bằng chuột."""
         w, h = pm.width(), pm.height()
-        half = w // 2
+        x = max(0, min(w, round(w * self._split)))
         qp = QPainter(pm)
-        qp.drawImage(QRect(0, 0, half, h), before, QRect(0, 0, half, h))
-        qp.fillRect(half - 1, 0, 3, h, QColor(15, 23, 42, 150))
-        qp.fillRect(half, 0, 1, h, QColor(255, 255, 255))
+        qp.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if x > 0:
+            qp.drawImage(QRect(0, 0, x, h), before, QRect(0, 0, x, h))
+        qp.fillRect(x - 2, 0, 5, h, QColor(15, 23, 42, 110))
+        qp.fillRect(x - 1, 0, 2, h, QColor(255, 255, 255))
+        # tay nắm tròn có hai mũi tên ở giữa vạch chia
+        cy = h // 2
+        qp.setPen(QPen(QColor(15, 23, 42, 120), 1))
+        qp.setBrush(QColor(255, 255, 255))
+        qp.drawEllipse(QPointF(x, cy), 15, 15)
+        qp.setPen(Qt.PenStyle.NoPen)
+        qp.setBrush(ACCENT)
+        qp.drawPolygon([QPointF(x - 10, cy), QPointF(x - 4, cy - 5), QPointF(x - 4, cy + 5)])
+        qp.drawPolygon([QPointF(x + 10, cy), QPointF(x + 4, cy - 5), QPointF(x + 4, cy + 5)])
         font = QFont(qp.font())
         font.setPixelSize(12)
         font.setBold(True)
         qp.setFont(font)
-        qp.setRenderHint(QPainter.RenderHint.Antialiasing)
-        for text, x in (("GỐC", 10), ("SAU CHỈNH", half + 10)):
-            rect = QRect(x, 10, qp.fontMetrics().horizontalAdvance(text) + 18, 24)
+        fm = qp.fontMetrics()
+        left_w, right_w = fm.horizontalAdvance("GỐC") + 18, fm.horizontalAdvance("SAU CHỈNH") + 18
+        labels = []
+        if x >= left_w + 20:                       # còn đủ chỗ ở phần ảnh gốc
+            labels.append(("GỐC", QRect(10, 10, left_w, 24)))
+        if w - x >= right_w + 20:                  # còn đủ chỗ ở phần sau chỉnh
+            labels.append(("SAU CHỈNH", QRect(w - right_w - 10, 10, right_w, 24)))
+        for text, rect in labels:
             qp.setPen(Qt.PenStyle.NoPen)
             qp.setBrush(QColor(15, 23, 42, 170))
             qp.drawRoundedRect(rect, 12, 12)
@@ -841,13 +1043,25 @@ class ColorPage(QWidget):
             qp.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
         qp.end()
 
+    def _drag_split(self, x: int):
+        """Chuột bấm hoặc kéo trên ảnh xem trước: dời vạch chia tới vị trí chuột."""
+        pm = self.preview.pixmap()
+        if self._view_mode() != "split" or pm is None or pm.isNull():
+            return
+        left = (self.preview.width() - pm.width()) / 2
+        self._split = max(0.0, min(1.0, (x - left) / pm.width()))
+        self._render()
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
         # Cửa sổ hẹp: lưới ảnh còn một cột và cột chỉnh hẹp lại để nhường chỗ cho ảnh xem trước
         narrow = self.width() < 1180
         tiny = self.width() < 900          # cửa sổ ở cỡ nhỏ nhất (1024 × 600)
-        self.left_panel.setFixedWidth(200 if narrow else 292)
-        self.right_panel.setFixedWidth(306 if tiny else 316 if narrow else 356)
+        self.left_panel.setFixedWidth(184 if tiny else 200 if narrow else 292)
+        self.lb_target_name.setText("Mức sáng" if tiny else "Mức sáng chung")
+        for b in (self.btn_pick, self.btn_all, self.btn_none):     # cỡ nhỏ nhất: bớt lề để chữ nút không bị cắt
+            b.setStyleSheet("padding-left: 4px; padding-right: 4px;" if tiny else "")
+        self.right_panel.setFixedWidth(316 if narrow else 356)     # hẹp hơn 316 thì nội dung cột phải bị cắt
         self._tiny = tiny
         self.notes.setVisible(bool(self.notes.text()) and not tiny)
         self.save_row.setDirection(QBoxLayout.Direction.TopToBottom if narrow
@@ -883,6 +1097,10 @@ class ColorPage(QWidget):
             self.worker.cancel()
             self.eta_label.setText("đang dừng…")
 
+    def _open_file(self, path: str):
+        if os.path.isfile(path) and hasattr(os, "startfile"):
+            os.startfile(path)
+
     def _open_out(self):
         if self._last_out and os.path.isdir(self._last_out) and hasattr(os, "startfile"):
             os.startfile(self._last_out)
@@ -901,6 +1119,7 @@ class ColorPage(QWidget):
         self._mode, self._pending = "done", ""
         self._refresh_state()
         self.bar_label.setText(msg)
+        self.run_view.finish(msg)
         self.btn_open.setEnabled(bool(ok))
         self.toast.emit(msg)
         if fail:

@@ -85,7 +85,7 @@ class ColorPageFlowTests(unittest.TestCase):
         page.btn_all.click()
         self.assertTrue(page.btn_confirm.isEnabled())
         self.assertEqual(page.btn_confirm.text(), "Xác nhận áp dụng cho 6 ảnh")
-        self.assertIn("«anh_0.jpg» cho 6 ảnh", page.bar_label.text())
+        self.assertIn("ảnh mẫu «anh_0.jpg» cho 6 ảnh", page.bar_label.text())
         # Bước 5: xác nhận, theo dõi tiến độ
         texts = []
         page.btn_confirm.click()
@@ -100,6 +100,10 @@ class ColorPageFlowTests(unittest.TestCase):
         self.assertEqual((done.width(), done.height()), (160, 100))
         self.assertGreater(done.pixelColor(5, 5).lightness(), 60)   # ảnh tối đã sáng lên
         self.assertEqual(page.file_list.item(3).data(color_page.STATE_ROLE), "done")
+        # mọi ảnh được dán đều được lưu đúng thông số của ảnh mẫu
+        edits = self.settings.data[color_page.EDITS_KEY]
+        self.assertEqual(len(edits), 6)
+        self.assertEqual(len({str(sorted(v.items())) for v in edits.values()}), 1)
         # ảnh gốc không bị đụng tới
         self.assertLess(QImage(os.path.join(self.tmp.name, "anh_3.jpg")).pixelColor(5, 5).lightness(), 50)
         page.btn_done.click()
@@ -149,6 +153,75 @@ class ColorPageFlowTests(unittest.TestCase):
         self.assertTrue(pump(lambda: page._mode == "done"))
         out = os.path.join(self.tmp.name, color_page.OUT_DIR_NAME)
         self.assertEqual(sorted(os.listdir(out)), ["anh_0_td.jpg", "anh_1_td.jpg"])
+
+    def test_controls_in_section_2_only_change_sample(self):
+        page = self.page
+        page.set_folder(self.tmp.name)
+        page.btn_all.click()
+        page.btn_auto.click()
+        page.adjust_panel.chk_auto.setChecked(True)
+        page.adjust_panel.btn_dark.click()
+        self.assertIsNone(page.worker)                                # không có gì được xuất
+        self.assertEqual(self.settings.data.get(color_page.EDITS_KEY, {}), {})   # chưa lưu cho ảnh nào
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, color_page.OUT_DIR_NAME)))
+        self.assertEqual(page.btn_auto_each.text(), "Máy tự chỉnh tối ưu 6 ảnh đã chọn")
+
+    def test_split_divider_can_be_dragged(self):
+        page = self.page
+        page.set_folder(self.tmp.name)
+        page._render()
+        pm = page.preview.pixmap()
+        left = (page.preview.width() - pm.width()) // 2
+        y = page.preview.height() // 2
+        QTest.mousePress(page.preview, Qt.MouseButton.LeftButton, pos=QPoint(left + pm.width() // 4, y))
+        self.assertAlmostEqual(page._split, 0.25, delta=0.02)
+        QTest.mouseMove(page.preview, QPoint(left + pm.width() * 3 // 4, y))
+        QTest.mouseRelease(page.preview, Qt.MouseButton.LeftButton, pos=QPoint(left + pm.width() * 3 // 4, y))
+        self.assertAlmostEqual(page._split, 0.75, delta=0.02)
+        # kéo quá mép: dừng ở mép
+        QTest.mousePress(page.preview, Qt.MouseButton.LeftButton, pos=QPoint(page.preview.width() - 1, y))
+        self.assertEqual(page._split, 1.0)
+        # trái vạch chia là ảnh gốc (tối), phải là ảnh sau chỉnh (sáng hơn)
+        QTest.mousePress(page.preview, Qt.MouseButton.LeftButton, pos=QPoint(left + pm.width() // 2, y))
+        img = page.preview.pixmap().toImage()
+        self.assertLess(img.pixelColor(img.width() // 4, img.height() - 5).lightness(),
+                        img.pixelColor(img.width() * 3 // 4, img.height() - 5).lightness())
+        # chế độ khác: bấm vào ảnh không dời vạch chia
+        page.view_buttons["after"].click()
+        QTest.mousePress(page.preview, Qt.MouseButton.LeftButton, pos=QPoint(left + 3, y))
+        self.assertAlmostEqual(page._split, 0.5, delta=0.02)
+
+    def test_match_mode_exports_even_brightness(self):
+        page = self.page
+        page.set_folder(self.tmp.name)
+        page.btn_all.click()
+        page.btn_try.click()
+        self.assertIn("xem thử", page.notes.text())
+        self.assertIsNone(page.worker)
+        page.btn_match.click()
+        self.assertIn("làm đều", page.bar_label.text())
+        page.btn_confirm.click()
+        self.assertTrue(pump(lambda: page._mode == "done"))
+        out = os.path.join(self.tmp.name, color_page.OUT_DIR_NAME)
+        light = [QImage(os.path.join(out, f"anh_{i}.jpg")).pixelColor(80, 50).lightness() for i in range(6)]
+        self.assertLess(max(light) - min(light), 14, light)
+        self.assertGreater(min(light), 100, light)
+        self.assertEqual(self.settings.data.get(color_page.EDITS_KEY, {}), {})
+
+    def test_filter_by_group_then_select_all(self):
+        bright = QImage(160, 100, QImage.Format.Format_RGB32)
+        bright.fill(QColor(225, 225, 222))
+        bright.save(os.path.join(self.tmp.name, "z_sang.jpg"), "JPG", 95)
+        page = self.page
+        page.set_folder(self.tmp.name)
+        self.assertTrue(pump(lambda: all(page.file_list.item(i).data(color_page.GROUP_ROLE)
+                                         for i in range(page.file_list.count()))))
+        page.filter_box.setCurrentIndex(page.filter_box.findData("bright"))
+        page.btn_all.click()
+        self.assertEqual([os.path.basename(f) for f in page._checked_files()], ["z_sang.jpg"])
+        page.filter_box.setCurrentIndex(0)
+        page.btn_all.click()
+        self.assertEqual(len(page._checked_files()), 7)
 
     def test_empty_folder(self):
         with tempfile.TemporaryDirectory() as empty:

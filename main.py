@@ -31,6 +31,8 @@ from splash import SplashWindow
 from stamp_page import StampPage
 from crop_page import CropPage
 from color_page import ColorPage
+from cull_page import CullPage
+from guide import GuideBar
 from store import ProfileStore, SettingsStore
 from theme import build_style
 from workers import PlanWorker, RenameWorker
@@ -53,7 +55,7 @@ FONT_FAMILY_PREFERRED = "Be Vietnam Pro"
 FONT_FAMILY_FALLBACK = "Segoe UI"
 
 # Thứ tự trang trong thanh bên và trong ngăn xếp trang
-PAGE_HOME, PAGE_RENAME, PAGE_CHECK, PAGE_STAMP, PAGE_COLOR, PAGE_CROP, PAGE_HISTORY = range(7)
+PAGE_HOME, PAGE_RENAME, PAGE_CHECK, PAGE_CULL, PAGE_STAMP, PAGE_COLOR, PAGE_CROP, PAGE_HISTORY = range(8)
 
 MODE_PAGE = {"replace_all": 0, "prefix": 1, "suffix": 2, "find_replace": 3,
              "delete": 4, "case": 5, "template": 6}
@@ -109,6 +111,13 @@ def _nav_icon(kind: str, color: str) -> QIcon:
         p.drawRoundedRect(3, 3, 14, 14, 3, 3)
         p.drawLine(6, 10, 9, 13)
         p.drawLine(9, 13, 14, 7)
+    elif kind == "cull":
+        p.drawLine(3, 4, 17, 4)
+        p.drawLine(3, 4, 8, 10)
+        p.drawLine(17, 4, 12, 10)
+        p.drawLine(8, 10, 8, 16)
+        p.drawLine(12, 10, 12, 14)
+        p.drawLine(8, 16, 12, 14)
     elif kind == "stamp":
         p.drawRoundedRect(3, 4, 14, 12, 2, 2)
         p.drawEllipse(6, 7, 3, 3)
@@ -279,6 +288,7 @@ class MainWindow(QMainWindow):
             ("home", "Trang chủ"),
             ("rename", "Đổi tên"),
             ("check", "Kiểm tra quy chuẩn"),
+            ("cull", "Lọc ảnh"),
             ("stamp", "Đóng dấu ảnh"),
             ("color", "Chỉnh màu ảnh"),
             ("crop", "Crop ảnh"),
@@ -300,6 +310,9 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self._page_home())
         self.stack.addWidget(self._page_rename())
         self.stack.addWidget(self._page_check())
+        self.cull_page = CullPage(lambda: self.src_folder, settings=self.settings)
+        self.cull_page.toast.connect(self.toast)
+        self.stack.addWidget(self.cull_page)
         self.stamp_page = StampPage(lambda: self.src_folder, settings=self.settings)
         self.stamp_page.toast.connect(self.toast)
         self.stack.addWidget(self.stamp_page)
@@ -310,6 +323,11 @@ class MainWindow(QMainWindow):
         self.crop_page.toast.connect(self.toast)
         self.stack.addWidget(self.crop_page)
         self.stack.addWidget(self._page_history())
+        self.guides = {}
+        for key, page in (("cull", self.cull_page), ("stamp", self.stamp_page), ("color", self.color_page),
+                          ("crop", self.crop_page)):
+            self.guides[key] = GuideBar(key, settings=self.settings)
+            page.layout().insertWidget(1, self.guides[key])      # ngay dưới tiêu đề trang
 
         root.addWidget(side)
         root.addWidget(self.stack, 1)
@@ -358,11 +376,32 @@ class MainWindow(QMainWindow):
         items = [
             ("Đổi tên file hàng loạt", "Đổi tên, đánh số lại, sắp xếp A → Z. Xem trước diff ký tự trước khi đổi và hoàn tác an toàn.", PAGE_RENAME, "ĐỔI TÊN"),
             ("Kiểm tra quy chuẩn", "Quét thư mục để tìm file có dấu, khoảng trắng, ký tự lạ hoặc vượt độ dài quy chuẩn.", PAGE_CHECK, "KIỂM TRA"),
+            ("Lọc ảnh", "Xem lần lượt, bấm Delete để loại ảnh hỏng. Máy gợi ý ảnh mờ, nhòe, cháy sáng và ảnh chụp liên tiếp.", PAGE_CULL, "LỌC ẢNH"),
             ("Đóng dấu ảnh", "Đóng chữ hoặc logo PNG lên ảnh, kéo thả vị trí tự do, nhớ vị trí và giữ nguyên kích thước gốc.", PAGE_STAMP, "ĐÓNG DẤU"),
             ("Chỉnh màu ảnh", "Máy tự chỉnh ảnh tối, nhạt màu, kém nét; tinh chỉnh; sao chép và dán cho cả loạt ảnh, xuất rất nhanh.", PAGE_COLOR, "CHỈNH MÀU"),
             ("Crop ảnh về cùng tỷ lệ", "Cắt cả thư mục về một tỷ lệ: vuông, dọc, ngang, 16:9, 16:10… hoặc thêm nền vừa trọn ảnh.", PAGE_CROP, "CẮT ẢNH"),
             ("Lịch sử đổi tên", "Xem lại nhật ký các lần đổi tên trước đây và hoàn tác chỉ với một lần bấm.", PAGE_HISTORY, "LỊCH SỬ"),
         ]
+        quick = QFrame(objectName="card")
+        q = QVBoxLayout(quick)
+        q.setContentsMargins(16, 12, 16, 12)
+        q.setSpacing(8)
+        head = QLabel("Mới dùng lần đầu? Xử lý một bộ ảnh theo thứ tự sau, bấm vào bước để mở:")
+        head.setProperty("role", "section")
+        head.setWordWrap(True)
+        q.addWidget(head)
+        flow = QHBoxLayout()
+        flow.setSpacing(8)
+        for i, (text, index) in enumerate((("Lọc ảnh hỏng", PAGE_CULL), ("Làm đều sáng, màu", PAGE_COLOR),
+                                           ("Đóng dấu", PAGE_STAMP), ("Cắt tỷ lệ", PAGE_CROP),
+                                           ("Đổi tên", PAGE_RENAME)), 1):
+            step = QPushButton(f"{i}.  {text}  →" if i < 5 else f"{i}.  {text}", objectName="primary" if i == 1 else "")
+            step.setCursor(Qt.CursorShape.PointingHandCursor)
+            step.clicked.connect(lambda _=False, idx=index: self.sidebar.setCurrentRow(idx))
+            flow.addWidget(step, 1)
+        q.addLayout(flow)
+        v.addWidget(quick)
+
         grid = QGridLayout()
         grid.setSpacing(14)
         for i, (name, desc, page_index, tag) in enumerate(items):
@@ -1376,10 +1415,14 @@ class MainWindow(QMainWindow):
             self._place_toast()
 
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 
 
 def main():
+    if "--self-check" in sys.argv:      # dùng khi đóng gói: mã thoát 0 nếu bản build có đủ OpenCV và mô hình khuôn mặt
+        import vision
+        ok = vision.available() and vision.find_faces(vision.np.zeros((320, 320, 3), vision.np.uint8)) == []
+        sys.exit(0 if ok else 3)
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     load_app_font(app)

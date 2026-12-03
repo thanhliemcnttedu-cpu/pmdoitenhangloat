@@ -5,14 +5,15 @@ import os
 ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
 
 INST = os.path.join(ROOT, "installer")
-EXCLUDES = ["tkinter", "unittest", "pydoc", "PIL", "numpy",
+EXCLUDES = ["tkinter", "unittest", "pydoc", "PIL",
             "PySide6.QtNetwork", "PySide6.QtQml", "PySide6.QtQuick", "PySide6.QtPdf",
             "PySide6.QtOpenGL", "PySide6.QtDBus"]
 # Bỏ phần Qt không dùng tới để bộ cài nhẹ hơn (app chỉ dùng QtCore/QtGui/QtWidgets + ảnh).
 _DROP = ("opengl32sw.dll", "qt6pdf.dll", "qt6network.dll", "qt6qml", "qt6quick",
          "qt6opengl.dll", "qt6virtualkeyboard", "qpdf.dll", "qtuiotouchplugin",
          "qnetworklistmanager", "qtvirtualkeyboardplugin", "qoffscreen.dll", "qminimal.dll",
-         "qdirect2d.dll", "qcertonlybackend", "qopensslbackend", "qschannelbackend")
+         "qdirect2d.dll", "qcertonlybackend", "qopensslbackend", "qschannelbackend",
+         "opencv_videoio_ffmpeg")       # phần đọc video của OpenCV (39 MB), app không dùng
 
 
 def slim(an):
@@ -31,7 +32,9 @@ a = slim(Analysis(
         (os.path.join(ROOT, "assets", "*.png"), "assets"),
         (os.path.join(ROOT, "assets", "*.ico"), "assets"),
         (os.path.join(ROOT, "assets", "*.svg"), "assets"),
+        (os.path.join(ROOT, "assets", "models", "*.onnx"), os.path.join("assets", "models")),   # mô hình tìm khuôn mặt
     ],
+    hiddenimports=["cv2", "numpy"],        # vision.py nạp OpenCV trong try/except nên phải khai báo rõ
     excludes=EXCLUDES,
     noarchive=False,
 ))

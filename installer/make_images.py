@@ -14,7 +14,7 @@ from PySide6.QtGui import (QColor, QFont, QFontDatabase, QGuiApplication, QImage
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 OUT = os.path.join(ROOT, "assets", "installer")
-VERSION = sys.argv[1] if len(sys.argv) > 1 else "1.2.0"
+VERSION = sys.argv[1] if len(sys.argv) > 1 else "1.3.0"
 FEATURES = ["Đổi tên hàng loạt", "Kiểm tra quy chuẩn", "Đóng dấu ảnh", "Chỉnh màu ảnh", "Crop theo tỷ lệ"]
 SCALES = (100, 150, 200, 250)
 SS = 2  # vẽ lớn gấp đôi rồi thu nhỏ để nét mịn
