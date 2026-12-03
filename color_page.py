@@ -1,42 +1,48 @@
-"""Trang 'Chỉnh màu ảnh': chỉnh tự động như nhiếp ảnh gia, tinh chỉnh, lưu, sao chép và dán.
+"""Trang 'Chỉnh màu ảnh': máy tự chỉnh ảnh mẫu, người dùng tinh chỉnh, rồi dán cho cả loạt ảnh.
 
-Luồng người dùng:
-1. Chọn một ảnh mẫu trong danh sách.
-2. Bấm 'Tự động chỉnh' để phần mềm phân tích (tối, thiếu màu, nhạt màu...), hoặc tự kéo thanh trượt.
-3. Bấm 'Lưu chỉnh sửa' khi đã vừa ý.
-4. Bấm 'Sao chép chỉnh sửa', rồi 'Dán chỉnh sửa': tích các ảnh cần áp dụng và bấm 'Xác nhận'.
-5. Phần mềm áp dụng chỉnh sửa cho các ảnh đã chọn và lưu ra thư mục đầu ra.
+Luồng người dùng (thanh 5 bước ở đầu trang luôn chỉ bước đang làm):
+1. Chọn thư mục ảnh. Ảnh hiện thành lưới ảnh thu nhỏ ở cột trái.
+2. Bấm một ảnh để lấy làm ảnh mẫu: máy tự phân tích (tối, ngả màu, nhạt màu, kém nét) và tự chỉnh.
+   Kéo thanh trượt để tinh chỉnh thêm nếu muốn; ảnh xem trước đổi ngay, có chế độ so sánh đôi.
+3. Bấm 'Lưu chỉnh sửa', rồi 'Sao chép chỉnh sửa'.
+4. Tích các ảnh cần áp dụng (hoặc 'Chọn tất cả'), bấm 'Dán chỉnh sửa của ảnh mẫu'.
+5. Bấm 'Xác nhận áp dụng cho N ảnh'. Thanh dưới hiện 'Đã xử lý ảnh i/N · x%'; xong thì mở thư mục xuất.
 """
 
 from __future__ import annotations
 
 import os
+import time
 
-from PySide6.QtCore import QTimer, Qt, Signal
-from PySide6.QtGui import QImage, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QFileDialog, QFrame, QHBoxLayout,
-                               QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
-                               QProgressBar, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
-                               QWidget)
+from PySide6.QtCore import QEvent, QPointF, QRect, QSize, QTimer, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPalette, QPen, QPixmap
+from PySide6.QtWidgets import (QApplication, QBoxLayout, QButtonGroup, QCheckBox, QFileDialog, QFrame, QHBoxLayout,
+                               QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QMessageBox,
+                               QProgressBar, QPushButton, QScrollArea, QSizePolicy, QStyle,
+                               QStyledItemDelegate, QVBoxLayout, QWidget)
 
 import stamp
 from adjust import (AdjustParams, apply_adjust, auto_enhance, params_from_dict,
                     params_to_dict)
 from adjust_panel import AdjustPanel
-from workers import ColorWorker
+from workers import ColorWorker, ThumbWorker
 
 OUT_DIR_NAME = "anh_da_chinh_mau"
 EDITS_KEY = "color_edits"
+THUMB_W, THUMB_H = 102, 68
 
-# Bộ nhớ đệm chỉnh sửa đã sao chép (dùng trong phiên làm việc)
+STEPS = ["1  Chọn thư mục", "2  Chỉnh ảnh mẫu", "3  Lưu và sao chép", "4  Chọn ảnh và dán",
+         "5  Xác nhận và xuất"]
+
+# Chỉnh sửa đã sao chép (dùng trong phiên làm việc): {"params": dict, "name": tên ảnh mẫu}
 _CLIP: dict | None = None
 
 
 def _card(title: str = "") -> tuple[QFrame, QVBoxLayout]:
     frame = QFrame(objectName="card")
     lay = QVBoxLayout(frame)
-    lay.setContentsMargins(16, 14, 16, 14)
-    lay.setSpacing(10)
+    lay.setContentsMargins(14, 12, 14, 12)
+    lay.setSpacing(9)
     if title:
         lbl = QLabel(title)
         lbl.setProperty("role", "section")
@@ -51,6 +57,100 @@ def _muted(text: str = "") -> QLabel:
     return lbl
 
 
+def _set_role(widget: QWidget, role: str) -> None:
+    if widget.property("role") != role:
+        widget.setProperty("role", role)
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+
+
+def _placeholder() -> QIcon:
+    pm = QPixmap(THUMB_W, THUMB_H)
+    pm.fill(QColor(148, 163, 184, 60))
+    return QIcon(pm)
+
+
+STATE_ROLE = Qt.ItemDataRole.UserRole + 1      # "" | "saved" | "done"
+ACCENT = QColor("#2563EB")
+GREEN = QColor("#16A34A")
+
+
+def _tick(qp: QPainter, box: QRect):
+    """Vẽ dấu tích trắng trong ô (không phụ thuộc phông chữ)."""
+    x, y, s = box.x(), box.y(), box.width()
+    qp.setPen(QPen(QColor("#FFFFFF"), max(1.6, s / 9), Qt.PenStyle.SolidLine,
+                   Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    qp.drawPolyline([QPointF(x + s * 0.26, y + s * 0.53), QPointF(x + s * 0.44, y + s * 0.70),
+                     QPointF(x + s * 0.75, y + s * 0.33)])
+
+
+class ThumbDelegate(QStyledItemDelegate):
+    """Ô ảnh thu nhỏ: ô tích lớn ở góc trên trái, dấu trạng thái ở góc trên phải, tên ở dưới.
+
+    Bấm vào ô tích chỉ đổi dấu tích, không đổi ảnh mẫu đang xem.
+    """
+
+    @staticmethod
+    def _check_rect(rect: QRect) -> QRect:
+        return QRect(rect.left() + 9, rect.top() + 9, 22, 22)
+
+    def sizeHint(self, option, index):
+        return QSize(THUMB_W + 10, THUMB_H + 32)
+
+    def paint(self, qp: QPainter, option, index):
+        qp.save()
+        qp.setRenderHint(QPainter.RenderHint.Antialiasing)
+        cell = option.rect.adjusted(2, 2, -2, -2)
+        if option.state & QStyle.StateFlag.State_Selected:
+            qp.setPen(QPen(ACCENT, 2))
+            qp.setBrush(QColor(37, 99, 235, 28))
+            qp.drawRoundedRect(cell, 9, 9)
+        icon = index.data(Qt.ItemDataRole.DecorationRole)
+        area = QRect(cell.left() + 4, cell.top() + 4, cell.width() - 8, THUMB_H)
+        if isinstance(icon, QIcon):
+            pm = icon.pixmap(QSize(THUMB_W, THUMB_H))
+            qp.drawPixmap(area.center().x() - pm.width() // 2, area.center().y() - pm.height() // 2, pm)
+        enabled = bool(option.state & QStyle.StateFlag.State_Enabled)
+        box = self._check_rect(option.rect)
+        if index.data(Qt.ItemDataRole.CheckStateRole) in (Qt.CheckState.Checked, Qt.CheckState.Checked.value):
+            qp.setPen(QPen(QColor("#FFFFFF"), 1.5))
+            qp.setBrush(ACCENT if enabled else QColor("#94A3B8"))
+            qp.drawRoundedRect(box, 6, 6)
+            _tick(qp, box)
+        else:
+            qp.setPen(QPen(QColor(100, 116, 139), 1.5))
+            qp.setBrush(QColor(255, 255, 255, 225))
+            qp.drawRoundedRect(box, 6, 6)
+        state = index.data(STATE_ROLE)
+        if state:
+            dot = QRect(option.rect.right() - 27, option.rect.top() + 10, 18, 18)
+            qp.setPen(QPen(QColor("#FFFFFF"), 1.5))
+            qp.setBrush(GREEN if state == "done" else ACCENT)
+            qp.drawEllipse(dot)
+            if state == "done":
+                _tick(qp, dot)
+        text_rect = QRect(cell.left() + 2, area.bottom() + 3, cell.width() - 4, cell.bottom() - area.bottom() - 4)
+        qp.setPen(option.palette.color(QPalette.ColorRole.Text))
+        qp.setFont(option.font)
+        text = option.fontMetrics.elidedText(str(index.data(Qt.ItemDataRole.DisplayRole) or ""),
+                                             Qt.TextElideMode.ElideLeft, text_rect.width())
+        qp.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, text)
+        qp.restore()
+
+    def editorEvent(self, event, model, option, index):
+        if event.type() in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
+                            QEvent.Type.MouseButtonDblClick):
+            hit = self._check_rect(option.rect).adjusted(-6, -6, 6, 6)
+            if event.button() == Qt.MouseButton.LeftButton and hit.contains(event.position().toPoint()):
+                if event.type() == QEvent.Type.MouseButtonRelease:
+                    checked = index.data(Qt.ItemDataRole.CheckStateRole) in (Qt.CheckState.Checked,
+                                                                             Qt.CheckState.Checked.value)
+                    model.setData(index, Qt.CheckState.Unchecked if checked else Qt.CheckState.Checked,
+                                  Qt.ItemDataRole.CheckStateRole)
+                return True
+        return False
+
+
 class ColorPage(QWidget):
     toast = Signal(str)
 
@@ -60,18 +160,31 @@ class ColorPage(QWidget):
         self._settings = settings
         self.folder = ""
         self.worker: ColorWorker | None = None
-        self._paste_mode = False
+        self._thumbs: ThumbWorker | None = None
+        self._old_threads: list = []
+        self._thumb_gen = 0
+        self._items: dict[str, QListWidgetItem] = {}
+        self._done: set[str] = set()
+        self._mode = "edit"            # edit | confirm | busy | done
+        self._pending = ""             # "paste" | "auto" khi đang chờ xác nhận
         self._base_path = ""
         self._base_img: QImage | None = None
+        self._small: QImage | None = None
+        self._small_key = None
+        self._last_out = ""
+        self._started = 0.0
         self.saved: dict[str, dict] = self._load_saved()
 
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
-        self.timer.setInterval(60)
         self.timer.timeout.connect(self._render)
 
         self._build()
         self._connect()
+        self._refresh_state()
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self._shutdown)
 
     # ------------------------------------------------------------------ dữ liệu
     def _load_saved(self) -> dict[str, dict]:
@@ -90,91 +203,163 @@ class ColorPage(QWidget):
     def _build(self):
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(12)
+        v.setSpacing(10)
         title = QLabel("CHỈNH MÀU ẢNH")
         title.setProperty("role", "title")
         v.addWidget(title)
-        v.addWidget(_muted("Tự động chỉnh một ảnh mẫu, tinh chỉnh, rồi sao chép và dán cho các ảnh khác."))
+
+        steps = QHBoxLayout()
+        steps.setSpacing(6)
+        self.step_labels = []
+        for text in STEPS:
+            lbl = QLabel(text)
+            lbl.setProperty("role", "step")
+            self.step_labels.append(lbl)
+            steps.addWidget(lbl)
+        steps.addStretch(1)
+        v.addLayout(steps)
 
         body = QHBoxLayout()
-        body.setSpacing(14)
+        body.setSpacing(12)
         body.addWidget(self._left(), 0)
-        body.addWidget(self._right(), 1)
+        body.addWidget(self._center(), 1)
+        body.addWidget(self._right(), 0)
         v.addLayout(body, 1)
         v.addWidget(self._action_bar())
 
-    def _left(self) -> QScrollArea:
-        col = QWidget()
-        v = QVBoxLayout(col)
-        v.setContentsMargins(0, 0, 4, 0)
-        v.setSpacing(12)
-
-        # 1 · Ảnh
-        f, lay = _card("1 · Chọn ảnh mẫu")
+    def _left(self) -> QFrame:
+        f, lay = _card("1 · Thư mục ảnh")
+        f.setFixedWidth(292)
+        self.btn_pick = QPushButton("Chọn thư mục ảnh…", objectName="primary")
+        lay.addWidget(self.btn_pick)
         row = QHBoxLayout()
         self.folder_edit = QLineEdit(readOnly=True, placeholderText="Chưa chọn thư mục ảnh")
         self.folder_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.btn_pick = QPushButton("Chọn…")
         self.btn_use_src = QPushButton("Dùng nguồn")
+        self.btn_use_src.setToolTip("Dùng thư mục nguồn đang mở ở trang Đổi tên")
         row.addWidget(self.folder_edit, 1)
-        row.addWidget(self.btn_pick)
         row.addWidget(self.btn_use_src)
         lay.addLayout(row)
-        self.file_list = QListWidget()
-        self.file_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.file_list.setMinimumHeight(150)
-        lay.addWidget(self.file_list)
-        self.count_label = _muted("Chưa có ảnh nào")
+
+        self.count_label = QLabel("Chưa có ảnh nào")
+        self.count_label.setProperty("role", "section")
         lay.addWidget(self.count_label)
-        v.addWidget(f)
-
-        # 2 · Tự động
-        f, lay = _card("2 · Tự động chỉnh")
-        self.btn_auto = QPushButton("Tự động chỉnh ảnh mẫu", objectName="primary")
-        self.btn_auto.setToolTip("Phần mềm tự tìm chỗ tối, thiếu màu, nhạt màu và chỉnh như nhiếp ảnh gia")
-        lay.addWidget(self.btn_auto)
-        self.notes = QLabel("Chọn ảnh mẫu rồi bấm Tự động chỉnh để xem phân tích.")
-        self.notes.setWordWrap(True)
-        self.notes.setProperty("role", "muted")
-        lay.addWidget(self.notes)
-        v.addWidget(f)
-
-        # 3 · Tinh chỉnh
-        f, lay = _card("3 · Tinh chỉnh")
-        self.adjust_panel = AdjustPanel("Kéo thanh để tinh chỉnh", flow_buttons=False)
-        lay.addWidget(self.adjust_panel)
-        self.chk_before = QCheckBox("So sánh: xem ảnh gốc")
-        lay.addWidget(self.chk_before)
-        v.addWidget(f)
-
-        # 4 · Lưu và áp dụng
-        f, lay = _card("4 · Lưu và áp dụng")
-        self.status = QLabel("Chưa chọn ảnh mẫu.")
-        self.status.setProperty("role", "section")
-        lay.addWidget(self.status)
-        self.btn_save = QPushButton("Lưu chỉnh sửa", objectName="primary")
-        lay.addWidget(self.btn_save)
         row = QHBoxLayout()
-        self.btn_copy = QPushButton("Sao chép chỉnh sửa")
-        self.btn_paste = QPushButton("Dán chỉnh sửa…")
-        row.addWidget(self.btn_copy)
-        row.addWidget(self.btn_paste)
+        self.btn_all = QPushButton("Chọn tất cả")
+        self.btn_none = QPushButton("Bỏ chọn")
+        row.addWidget(self.btn_all)
+        row.addWidget(self.btn_none)
         lay.addLayout(row)
-        self.paste_hint = _muted("")
-        lay.addWidget(self.paste_hint)
+
+        self.file_list = QListWidget(objectName="thumbs")
+        self.file_list.setViewMode(QListView.ViewMode.IconMode)
+        self.file_list.setResizeMode(QListView.ResizeMode.Adjust)
+        self.file_list.setMovement(QListView.Movement.Static)
+        self.file_list.setIconSize(QSize(THUMB_W, THUMB_H))
+        self.file_list.setGridSize(QSize(THUMB_W + 12, THUMB_H + 34))
+        self.file_list.setUniformItemSizes(True)
+        self.file_list.setWordWrap(False)
+        self.file_list.setTextElideMode(Qt.TextElideMode.ElideLeft)
+        self.file_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.file_list.setItemDelegate(ThumbDelegate(self.file_list))
+        lay.addWidget(self.file_list, 1)
+        self.file_list.setToolTip("Bấm ảnh: lấy làm ảnh mẫu. Ô vuông ở góc trái: chọn ảnh cần áp dụng.\n"
+                                  "Chấm xanh dương ở góc phải: ảnh đã lưu chỉnh sửa.\n"
+                                  "Dấu tích xanh lá ở góc phải: ảnh đã xuất xong.")
+        self.list_hint = _muted("Bấm ảnh: lấy làm ảnh mẫu. Ô vuông ở góc ảnh: chọn ảnh cần áp dụng.")
+        lay.addWidget(self.list_hint)
+        self.left_panel = f
+        return f
+
+    def _center(self) -> QFrame:
+        f, lay = _card()
+        head = QHBoxLayout()
+        self.preview_title = QLabel("Xem trước")
+        self.preview_title.setProperty("role", "section")
+        self.preview_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        head.addWidget(self.preview_title, 1)
+        self.view_group = QButtonGroup(self)
+        self.view_buttons = {}
+        for key, text in (("split", "So sánh đôi"), ("after", "Sau chỉnh"), ("before", "Ảnh gốc")):
+            b = QPushButton(text, objectName="seg")
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.view_group.addButton(b)
+            self.view_buttons[key] = b
+            head.addWidget(b)
+        self.view_buttons["split"].setChecked(True)
+        lay.addLayout(head)
+        self.info_label = _muted("")
+        self.info_label.setWordWrap(False)
+        self.info_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lay.addWidget(self.info_label)
+        self.preview = QLabel("Chọn thư mục ảnh ở cột bên trái để bắt đầu")
+        self.preview.setProperty("role", "muted")
+        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview.setMinimumSize(190, 170)
+        self.preview.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        lay.addWidget(self.preview, 1)
+        self.notes = QLabel("")
+        self.notes.setProperty("role", "badge")
+        self.notes.setWordWrap(True)
+        self.notes.setVisible(False)
+        lay.addWidget(self.notes)
+        return f
+
+    def _right(self) -> QScrollArea:
+        col = QWidget()
+        v = QVBoxLayout(col)
+        v.setContentsMargins(0, 0, 4, 0)
+        v.setSpacing(10)
+
+        f, lay = _card("2 · Chỉnh ảnh mẫu")
+        self.btn_auto = QPushButton("Tự động chỉnh tối ưu", objectName="primary")
+        self.btn_auto.setToolTip("Máy tự tìm chỗ tối, ngả màu, nhạt màu, kém nét và chỉnh như nhiếp ảnh gia")
+        lay.addWidget(self.btn_auto)
+        self.chk_auto_pick = QCheckBox("Tự chỉnh ngay khi chọn ảnh mẫu")
+        self.chk_auto_pick.setChecked(True)
+        lay.addWidget(self.chk_auto_pick)
         v.addWidget(f)
 
-        # 5 · Xuất
-        f, lay = _card("5 · Thư mục xuất")
+        self.adjust_panel = AdjustPanel("Tinh chỉnh bằng tay (nếu muốn)", flow_buttons=False,
+                                        hint="Kéo thanh trượt, ảnh xem trước đổi ngay.")
+        v.addWidget(self.adjust_panel)
+
+        f, lay = _card("3 · Lưu và sao chép")
+        self.status = _muted("Chưa chọn ảnh mẫu.")
+        lay.addWidget(self.status)
+        row = self.save_row = QHBoxLayout()
+        self.btn_save = QPushButton("Lưu chỉnh sửa", objectName="primary")
+        self.btn_copy = QPushButton("Sao chép chỉnh sửa")
+        row.addWidget(self.btn_save)
+        row.addWidget(self.btn_copy)
+        lay.addLayout(row)
+        v.addWidget(f)
+
+        f, lay = _card("4 · Áp dụng cho nhiều ảnh")
+        self.clip_label = _muted("Chưa sao chép chỉnh sửa nào.")
+        lay.addWidget(self.clip_label)
+        self.btn_paste = QPushButton("Dán chỉnh sửa của ảnh mẫu", objectName="primary")
+        lay.addWidget(self.btn_paste)
+        self.btn_auto_each = QPushButton("Tự chỉnh riêng từng ảnh đã chọn")
+        self.btn_auto_each.setToolTip("Không dùng ảnh mẫu: máy phân tích và chỉnh riêng cho từng ảnh đã tích.\n"
+                                      "Hợp khi các ảnh sáng tối khác nhau nhiều.")
+        lay.addWidget(self.btn_auto_each)
+        v.addWidget(f)
+
+        f, lay = _card("Nơi lưu ảnh đã chỉnh")
         row = QHBoxLayout()
         self.out_edit = QLineEdit(readOnly=True, placeholderText="Thư mục đầu ra")
         self.out_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.btn_out = QPushButton("Chọn…")
+        self.btn_out = QPushButton("Đổi…")
         row.addWidget(self.out_edit, 1)
         row.addWidget(self.btn_out)
         lay.addLayout(row)
         self.suffix_edit = QLineEdit(placeholderText="Hậu tố tên file (để trống = giữ tên)")
         lay.addWidget(self.suffix_edit)
+        self.chk_open = QCheckBox("Mở thư mục sau khi xong")
+        self.chk_open.setChecked(True)
+        lay.addWidget(self.chk_open)
         v.addWidget(f)
         v.addStretch(1)
 
@@ -183,74 +368,67 @@ class ColorPage(QWidget):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidget(col)
-        scroll.setFixedWidth(404)
-        for combo in col.findChildren(QWidget):
-            if combo.metaObject().className() == "QComboBox":
-                combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.left_scroll = scroll
+        scroll.setFixedWidth(356)
+        self.right_panel = scroll
         return scroll
-
-    def _right(self) -> QFrame:
-        f, lay = _card()
-        self.preview_title = QLabel("Xem trước")
-        self.preview_title.setProperty("role", "section")
-        lay.addWidget(self.preview_title)
-        self.info_label = QLabel("")
-        self.info_label.setProperty("role", "muted")
-        lay.addWidget(self.info_label)
-        self.preview = QLabel("Chọn một ảnh mẫu ở danh sách bên trái")
-        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview.setMinimumSize(480, 360)
-        lay.addWidget(self.preview, 1)
-        return f
 
     def _action_bar(self) -> QFrame:
         bar = QFrame(objectName="card")
         h = QHBoxLayout(bar)
         h.setContentsMargins(16, 10, 16, 10)
         h.setSpacing(12)
-        self.chk_open = QCheckBox("Mở thư mục sau khi xong")
-        self.chk_open.setChecked(True)
+        self.bar_label = QLabel("")
+        self.bar_label.setProperty("role", "section")
+        self.bar_label.setWordWrap(True)
         self.progress = QProgressBar()
-        self.progress.setVisible(False)
-        self.progress.setMinimumWidth(200)
-        self.paste_label = QLabel("")
-        self.paste_label.setProperty("role", "section")
-        self.paste_label.setVisible(False)
-        self.btn_cancel_paste = QPushButton("Hủy dán")
-        self.btn_cancel_paste.setVisible(False)
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(12)
+        self.progress.setMinimumWidth(220)
+        self.eta_label = _muted("")
+        self.eta_label.setWordWrap(False)
+        self.btn_next = QPushButton("", objectName="primary")
+        self.btn_cancel_paste = QPushButton("Hủy")
         self.btn_confirm = QPushButton("Xác nhận áp dụng", objectName="primary")
-        self.btn_confirm.setVisible(False)
-        self.btn_cancel = QPushButton("Hủy", objectName="danger")
-        self.btn_cancel.setVisible(False)
-        h.addWidget(self.chk_open)
-        h.addStretch(1)
-        h.addWidget(self.paste_label)
-        h.addWidget(self.progress, 1)
+        self.btn_cancel = QPushButton("Dừng", objectName="danger")
+        self.btn_open = QPushButton("Mở thư mục ảnh đã chỉnh", objectName="primary")
+        self.btn_done = QPushButton("Xong")
+        h.addWidget(self.bar_label, 2)
+        h.addWidget(self.progress, 2)
+        h.addWidget(self.eta_label)
+        h.addWidget(self.btn_next)
         h.addWidget(self.btn_cancel)
         h.addWidget(self.btn_cancel_paste)
         h.addWidget(self.btn_confirm)
+        h.addWidget(self.btn_done)
+        h.addWidget(self.btn_open)
+        bar.setMinimumHeight(60)
         return bar
 
     # ------------------------------------------------------------------ sự kiện
     def _connect(self):
         self.btn_pick.clicked.connect(self._pick_folder)
         self.btn_use_src.clicked.connect(self._use_source)
+        self.btn_all.clicked.connect(lambda: self._check_all(True))
+        self.btn_none.clicked.connect(lambda: self._check_all(False))
         self.file_list.currentItemChanged.connect(lambda *_: self._on_selection())
+        self.file_list.itemChanged.connect(lambda *_: self._touch())
         self.btn_auto.clicked.connect(self._auto)
         self.btn_save.clicked.connect(self._save_edit)
         self.btn_copy.clicked.connect(self._copy)
-        self.btn_paste.clicked.connect(self._enter_paste)
-        self.btn_cancel_paste.clicked.connect(self._exit_paste)
+        self.btn_paste.clicked.connect(lambda: self._ask_confirm("paste"))
+        self.btn_auto_each.clicked.connect(lambda: self._ask_confirm("auto"))
+        self.btn_cancel_paste.clicked.connect(self._leave_confirm)
         self.btn_confirm.clicked.connect(self._confirm_apply)
         self.btn_out.clicked.connect(self._pick_out)
         self.btn_cancel.clicked.connect(self._cancel)
+        self.btn_open.clicked.connect(self._open_out)
+        self.btn_done.clicked.connect(self._leave_confirm)
+        self.btn_next.clicked.connect(self._next)
         self.adjust_panel.changed.connect(self._on_adjust_changed)
-        self.adjust_panel.changed.connect(self.schedule)
-        self.chk_before.toggled.connect(self.schedule)
+        self.view_group.buttonClicked.connect(lambda *_: self.schedule())
 
-    def schedule(self, *_):
-        self.timer.start()
+    def schedule(self, delay: int = 10):
+        self.timer.start(delay)
 
     def _current_path(self) -> str:
         item = self.file_list.currentItem()
@@ -272,29 +450,83 @@ class ColorPage(QWidget):
         folder = QFileDialog.getExistingDirectory(self, "Chọn thư mục xuất ảnh", self.out_edit.text())
         if folder:
             self.out_edit.setText(folder)
+            self._refresh_state()
 
     def set_folder(self, folder: str):
         self.folder = os.path.abspath(folder)
         self.folder_edit.setText(self.folder)
+        self.btn_pick.setToolTip(self.folder)
+        self._mode, self._pending = "edit", ""
+        self._done.clear()
         self.file_list.blockSignals(True)
         self.file_list.clear()
-        names = sorted(n for n in os.listdir(self.folder)
-                       if n.lower().endswith(stamp.IMAGE_EXTS) and os.path.isfile(os.path.join(self.folder, n)))
+        self._items.clear()
+        try:
+            names = sorted(n for n in os.listdir(self.folder)
+                           if n.lower().endswith(stamp.IMAGE_EXTS)
+                           and os.path.isfile(os.path.join(self.folder, n)))
+        except OSError as exc:
+            names = []
+            self.toast.emit(f"Không mở được thư mục: {exc}")
+        blank = _placeholder()
         for n in names:
-            item = QListWidgetItem(n)
+            path = os.path.join(self.folder, n)
+            item = QListWidgetItem(blank, n)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
             item.setCheckState(Qt.CheckState.Unchecked)
-            item.setData(Qt.ItemDataRole.UserRole, os.path.join(self.folder, n))
+            item.setData(Qt.ItemDataRole.UserRole, path)
+            item.setToolTip(n)
+            item.setSizeHint(QSize(THUMB_W + 10, THUMB_H + 32))
             self.file_list.addItem(item)
+            self._items[path] = item
         self.file_list.blockSignals(False)
         self.out_edit.setText(os.path.join(self.folder, OUT_DIR_NAME))
         self._refresh_all_items()
-        self.count_label.setText(f"Có {len(names)} ảnh trong thư mục")
-        self._base_path, self._base_img = "", None
+        self._base_path, self._base_img, self._small_key = "", None, None
+        self._start_thumbs([os.path.join(self.folder, n) for n in names])
         if self.file_list.count():
             self.file_list.setCurrentRow(0)
         else:
+            self.preview.setPixmap(QPixmap())
             self.preview.setText("Thư mục không có ảnh phù hợp")
+            self.notes.setVisible(False)
+        self._refresh_state()
+
+    # ------------------------------------------------------------------ ảnh thu nhỏ
+    def _start_thumbs(self, files: list[str]):
+        self._stop_thread(self._thumbs)
+        self._thumb_gen += 1
+        self._thumbs = None
+        if not files:
+            return
+        self._thumbs = ThumbWorker(self._thumb_gen, files, max(THUMB_W, THUMB_H) * 2)
+        self._thumbs.ready.connect(self._on_thumb)
+        self._thumbs.start()
+
+    def _stop_thread(self, thread):
+        if thread is None:
+            return
+        thread.cancel()
+        if thread.isRunning():       # giữ tham chiếu tới khi luồng dừng hẳn
+            self._old_threads.append(thread)
+            thread.finished.connect(lambda t=thread: self._old_threads.remove(t)
+                                    if t in self._old_threads else None)
+
+    def _on_thumb(self, gen: int, path: str, img: QImage):
+        item = self._items.get(path)
+        if gen != self._thumb_gen or item is None:
+            return
+        pm = QPixmap.fromImage(img).scaled(THUMB_W, THUMB_H, Qt.AspectRatioMode.KeepAspectRatio,
+                                           Qt.TransformationMode.SmoothTransformation)
+        self.file_list.blockSignals(True)
+        item.setIcon(QIcon(pm))
+        self.file_list.blockSignals(False)
+
+    def _shutdown(self):
+        for t in [self._thumbs, self.worker, *self._old_threads]:
+            if t is not None:
+                t.cancel()
+                t.wait(3000)
 
     # ------------------------------------------------------------------ danh sách và trạng thái
     def _refresh_item(self, item):
@@ -302,24 +534,68 @@ class ColorPage(QWidget):
             return
         path = item.data(Qt.ItemDataRole.UserRole)
         name = os.path.basename(path)
-        item.setText(f"{name}    ◐ đã lưu chỉnh" if path in self.saved else name)
+        self.file_list.blockSignals(True)
+        item.setText(os.path.splitext(name)[0])
+        item.setData(STATE_ROLE, "done" if path in self._done else "saved" if path in self.saved else "")
+        item.setToolTip(name + ("\nĐã xuất ảnh đã chỉnh" if path in self._done
+                                else "\nĐã lưu chỉnh sửa" if path in self.saved else ""))
+        self.file_list.blockSignals(False)
 
     def _refresh_all_items(self):
         for i in range(self.file_list.count()):
             self._refresh_item(self.file_list.item(i))
 
+    def _check_all(self, checked: bool):
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        self.file_list.blockSignals(True)
+        for i in range(self.file_list.count()):
+            self.file_list.item(i).setCheckState(state)
+        self.file_list.blockSignals(False)
+        self._touch()
+
+    def _checked_files(self) -> list[str]:
+        out = []
+        for i in range(self.file_list.count()):
+            item = self.file_list.item(i)
+            if item.checkState() == Qt.CheckState.Checked:
+                out.append(item.data(Qt.ItemDataRole.UserRole))
+        return out
+
     def _on_selection(self):
         path = self._current_path()
-        p = params_from_dict(self.saved[path]) if path in self.saved else AdjustParams()
-        self.adjust_panel.set_params(p)
-        self.notes.setText("Chọn ảnh mẫu rồi bấm Tự động chỉnh để xem phân tích." if not path else
-                           ("Đã có chỉnh sửa đã lưu cho ảnh này." if path in self.saved
-                            else "Ảnh này chưa được chỉnh."))
-        self._update_status()
+        if path and path != self._base_path:
+            self._base_img = stamp.load_image(path)
+            self._base_path, self._small_key = path, None
+        if not path:
+            self.adjust_panel.set_params(AdjustParams())
+            self._show_notes([])
+        elif path in self.saved:
+            self.adjust_panel.set_params(params_from_dict(self.saved[path]))
+            self._show_notes(["Ảnh này đã có chỉnh sửa đã lưu."])
+        elif self.chk_auto_pick.isChecked() and self._base_img is not None:
+            p, notes = auto_enhance(self._base_img)
+            self.adjust_panel.set_params(p)
+            self._show_notes(notes, auto=True)
+        else:
+            self.adjust_panel.set_params(AdjustParams())
+            self._show_notes([])
+        self._touch()
         self.schedule()
 
+    def _show_notes(self, notes: list[str], auto: bool = False):
+        self.notes.setVisible(bool(notes) and not getattr(self, "_tiny", False))
+        head = "Máy đã phân tích và tự chỉnh:  " if auto else ""
+        self.notes.setText(head + "  ·  ".join(n.rstrip(".") for n in notes))
+
+    def _touch(self):
+        """Người dùng làm tiếp sau khi xuất xong: bỏ thông báo hoàn tất, quay về chỉnh sửa."""
+        if self._mode == "done":
+            self._mode = "edit"
+        self._refresh_state()
+
     def _on_adjust_changed(self):
-        self._update_status()
+        self._touch()
+        self.schedule()
 
     def _is_unsaved(self) -> bool:
         path = self._current_path()
@@ -329,32 +605,107 @@ class ColorPage(QWidget):
         stored = self.saved.get(path, params_to_dict(AdjustParams()))
         return current != stored
 
-    def _update_status(self):
+    def _step(self) -> int:
+        """Bước người dùng đang ở (1..5)."""
         path = self._current_path()
+        if not self.folder or not path:
+            return 1
+        if self._mode != "edit":
+            return 5
+        if self._is_unsaved() or path not in self.saved:
+            return 2
+        if _CLIP is None or _CLIP["params"] != self.saved[path]:
+            return 3
+        return 4
+
+    def _refresh_state(self, *_):
+        """Cập nhật thanh bước, nút bấm và thanh dưới theo trạng thái hiện tại."""
+        step = self._step()
+        for i, lbl in enumerate(self.step_labels, 1):
+            _set_role(lbl, "stepActive" if i == step else "stepDone" if i < step else "step")
+
+        path = self._current_path()
+        n = len(self._checked_files())
+        total = self.file_list.count()
+        self.count_label.setText(f"{total} ảnh · đã chọn {n}" if total else "Chưa có ảnh nào")
         if not path:
             self.status.setText("Chưa chọn ảnh mẫu.")
-            return
-        if self._is_unsaved():
-            self.status.setText("● Có chỉnh sửa chưa lưu")
+        elif self._is_unsaved():
+            self.status.setText("● Có chỉnh sửa chưa lưu. Vừa ý thì bấm Lưu chỉnh sửa.")
         elif path in self.saved:
-            self.status.setText("✓ Đã lưu chỉnh sửa cho ảnh này")
+            self.status.setText("✓ Đã lưu chỉnh sửa cho ảnh mẫu này.")
         else:
-            self.status.setText("Ảnh chưa có chỉnh sửa")
+            self.status.setText("Ảnh chưa có chỉnh sửa.")
+        self.clip_label.setText(f"Đang giữ chỉnh sửa của ảnh mẫu: {_CLIP['name']}" if _CLIP
+                                else "Chưa sao chép chỉnh sửa nào.")
+
+        busy = self._mode == "busy"
+        editing = self._mode == "edit"
+        self.left_panel.setEnabled(not busy)
+        self.right_panel.setEnabled(editing or self._mode == "done")
+        self.btn_auto.setEnabled(bool(path))
+        self.btn_save.setEnabled(bool(path) and (self._is_unsaved() or path not in self.saved))
+        self.btn_copy.setEnabled(bool(path) and path in self.saved and not self._is_unsaved())
+        self.btn_paste.setEnabled(_CLIP is not None and total > 0)
+        self.btn_auto_each.setEnabled(total > 0)
+
+        confirm = self._mode == "confirm"
+        done = self._mode == "done"
+        self.progress.setVisible(busy)
+        self.eta_label.setVisible(busy)
+        self.btn_cancel.setVisible(busy)
+        self.btn_cancel_paste.setVisible(confirm)
+        self.btn_confirm.setVisible(confirm)
+        self.btn_open.setVisible(done)
+        self.btn_done.setVisible(done)
+        self.btn_next.setVisible(editing)
+        if confirm:
+            what = (f"Dán chỉnh sửa của ảnh mẫu «{_CLIP['name']}»" if self._pending == "paste" and _CLIP
+                    else "Máy tự chỉnh riêng từng ảnh")
+            if n:
+                self.bar_label.setText(f"{what} cho {n} ảnh đang chọn?")
+            else:
+                self.bar_label.setText("Chưa chọn ảnh nào: hãy tích ảnh ở cột trái hoặc bấm Chọn tất cả.")
+            self.btn_confirm.setText(f"Xác nhận áp dụng cho {n} ảnh")
+            self.btn_confirm.setEnabled(n > 0)
+        elif editing:
+            if step == 4 and not n:
+                text, action = "Bước 4: tích các ảnh cần áp dụng ở cột trái, hoặc chọn hết một lần.", "Chọn tất cả ảnh"
+            else:
+                text, action = {
+                    1: ("Bước 1: mở thư mục chứa các ảnh cần chỉnh màu.", "Chọn thư mục ảnh…"),
+                    2: ("Bước 2: máy đã chỉnh ảnh mẫu. Tinh chỉnh thêm nếu muốn, vừa ý thì lưu lại.", "Lưu chỉnh sửa"),
+                    3: ("Bước 3: sao chép chỉnh sửa của ảnh mẫu để dùng cho các ảnh khác.", "Sao chép chỉnh sửa"),
+                    4: (f"Bước 4: đang chọn {n} ảnh. Dán chỉnh sửa của ảnh mẫu cho các ảnh này.",
+                        "Dán chỉnh sửa của ảnh mẫu"),
+                }[step]
+            self.bar_label.setText(text)
+            self.btn_next.setText(action)
+
+    def _next(self):
+        """Nút ở thanh dưới: làm đúng việc của bước hiện tại."""
+        step = self._step()
+        if step == 1:
+            self._pick_folder()
+        elif step == 2:
+            self._save_edit()
+        elif step == 3:
+            self._copy()
+        elif not self._checked_files():
+            self._check_all(True)
+        else:
+            self._ask_confirm("paste")
 
     # ------------------------------------------------------------------ tự động / lưu / sao chép
     def _auto(self):
         path = self._current_path()
-        if not path:
+        if not path or self._base_img is None:
             self.toast.emit("Hãy chọn một ảnh mẫu trước.")
             return
-        img = stamp.load_image(path)
-        if img is None:
-            self.toast.emit("Không đọc được ảnh này.")
-            return
-        p, notes = auto_enhance(img)
+        p, notes = auto_enhance(self._base_img)
         self.adjust_panel.set_params(p)
-        self.notes.setText("\n".join("• " + n for n in notes))
-        self._update_status()
+        self._show_notes(notes, auto=True)
+        self._refresh_state()
         self.schedule()
 
     def _save_edit(self):
@@ -365,76 +716,42 @@ class ColorPage(QWidget):
         p = self.adjust_panel.params()
         if p.is_identity():
             self.saved.pop(path, None)
+            self.toast.emit("Ảnh mẫu chưa có chỉnh sửa nào: bấm Tự động chỉnh tối ưu hoặc kéo thanh trượt.")
         else:
             self.saved[path] = params_to_dict(p)
+            self.toast.emit("Đã lưu chỉnh sửa. Tiếp theo: bấm Sao chép chỉnh sửa.")
         self._save_saved()
         self._refresh_item(self.file_list.currentItem())
-        self._update_status()
-        self.toast.emit("Đã lưu chỉnh sửa cho ảnh này.")
+        self._refresh_state()
 
     def _copy(self):
         global _CLIP
         path = self._current_path()
-        if path not in self.saved:
+        if path not in self.saved or self._is_unsaved():
             self.toast.emit("Hãy bấm Lưu chỉnh sửa trước khi sao chép.")
             return
-        _CLIP = dict(self.saved[path])
-        self.toast.emit("Đã sao chép chỉnh sửa. Bấm Dán chỉnh sửa để áp dụng cho ảnh khác.")
+        _CLIP = {"params": dict(self.saved[path]), "name": os.path.basename(path)}
+        self.toast.emit("Đã sao chép. Tích các ảnh cần áp dụng rồi bấm Dán chỉnh sửa của ảnh mẫu.")
+        self._refresh_state()
 
     # ------------------------------------------------------------------ dán và xác nhận
-    def _enter_paste(self):
-        if _CLIP is None:
+    def _ask_confirm(self, kind: str):
+        if kind == "paste" and _CLIP is None:
             self.toast.emit("Chưa có chỉnh sửa nào được sao chép.")
             return
-        if not self.folder:
+        if not self.file_list.count():
             self.toast.emit("Hãy chọn thư mục ảnh trước.")
             return
-        self._paste_mode = True
-        self.paste_hint.setText("Tích các ảnh cần áp dụng trong danh sách, rồi bấm Xác nhận áp dụng ở dưới.")
-        self.paste_label.setVisible(True)
-        self.btn_cancel_paste.setVisible(True)
-        self.btn_confirm.setVisible(True)
-        self._refresh_confirm_label()
-        self.file_list.blockSignals(True)
-        for i in range(self.file_list.count()):
-            self.file_list.item(i).setCheckState(Qt.CheckState.Unchecked)
-        self.file_list.blockSignals(False)
-        # Tránh nối trùng khi bấm Dán nhiều lần liên tiếp
-        try:
-            self.file_list.itemChanged.disconnect(self._refresh_confirm_label)
-        except (RuntimeError, TypeError):
-            pass
-        self.file_list.itemChanged.connect(self._refresh_confirm_label)
+        self._mode, self._pending = "confirm", kind
+        self._refresh_state()
 
-    def _exit_paste(self):
-        self._paste_mode = False
-        self.paste_hint.setText("")
-        self.paste_label.setVisible(False)
-        self.btn_cancel_paste.setVisible(False)
-        self.btn_confirm.setVisible(False)
-        try:
-            self.file_list.itemChanged.disconnect(self._refresh_confirm_label)
-        except (RuntimeError, TypeError):
-            pass
-
-    def _checked_files(self) -> list[str]:
-        out = []
-        for i in range(self.file_list.count()):
-            item = self.file_list.item(i)
-            if item.checkState() == Qt.CheckState.Checked:
-                out.append(item.data(Qt.ItemDataRole.UserRole))
-        return out
-
-    def _refresh_confirm_label(self, *_):
-        n = len(self._checked_files())
-        self.paste_label.setText(f"Đã chọn {n} ảnh để áp dụng")
-        self.btn_confirm.setText(f"Xác nhận áp dụng ({n} ảnh)")
-        self.btn_confirm.setEnabled(n > 0)
+    def _leave_confirm(self):
+        self._mode, self._pending = "edit", ""
+        self._refresh_state()
 
     def _confirm_apply(self):
-        global _CLIP
         files = self._checked_files()
-        if not files or _CLIP is None:
+        if not files:
             self.toast.emit("Hãy tích ít nhất một ảnh cần áp dụng.")
             return
         out_dir = self.out_edit.text()
@@ -442,79 +759,152 @@ class ColorPage(QWidget):
         if not out_dir:
             self.toast.emit("Hãy chọn thư mục xuất.")
             return
-        if os.path.normcase(os.path.abspath(out_dir)) == os.path.normcase(os.path.abspath(self.folder)) and not suffix:
+        if os.path.normcase(os.path.abspath(out_dir)) == os.path.normcase(self.folder) and not suffix:
             QMessageBox.warning(self, "Tránh ghi đè",
                                 "Thư mục xuất trùng thư mục ảnh gốc và không có hậu tố.\n"
                                 "Hãy chọn thư mục khác hoặc thêm hậu tố để không ghi đè ảnh gốc.")
             return
-        if QMessageBox.question(self, "Xác nhận áp dụng",
-                                f"Áp dụng chỉnh sửa cho {len(files)} ảnh và lưu vào:\n{out_dir}") \
-                != QMessageBox.StandardButton.Yes:
-            return
-        # Ghi nhớ chỉnh sửa cho các ảnh được áp dụng, rồi xuất ra
-        for f in files:
-            self.saved[f] = dict(_CLIP)
-        self._save_saved()
+        auto_each = self._pending == "auto"
+        params_map = {}
+        if not auto_each:
+            # Ghi nhớ chỉnh sửa cho các ảnh được dán, rồi xuất ra
+            params_map = {f: dict(_CLIP["params"]) for f in files}
+            self.saved.update(params_map)
+            self._save_saved()
+        self._done.difference_update(files)
         self._refresh_all_items()
         self._last_out = out_dir
-        self.worker = ColorWorker(files, {f: dict(_CLIP) for f in files}, out_dir, suffix)
+        self._started = time.monotonic()
+        self.worker = ColorWorker(files, params_map, out_dir, suffix, auto_each=auto_each)
         self.worker.progress.connect(self._on_progress)
+        self.worker.item_done.connect(self._on_item_done)
         self.worker.completed.connect(self._on_done)
-        self._exit_paste()
-        self._set_busy(True)
+        self._mode = "busy"
+        self._refresh_state()
+        self.progress.setRange(0, len(files))
+        self._on_progress(0, len(files))
         self.worker.start()
 
     # ------------------------------------------------------------------ xem trước
+    def _view_mode(self) -> str:
+        return next((k for k, b in self.view_buttons.items() if b.isChecked()), "after")
+
     def _render(self):
         path = self._current_path()
         if not path:
             return
-        if path != self._base_path:
-            self._base_img = stamp.load_image(path)
-            self._base_path = path
         if self._base_img is None:
+            self.preview.setPixmap(QPixmap())
             self.preview.setText("Không đọc được ảnh này")
             return
         w, h = self._base_img.width(), self._base_img.height()
         box = self.preview.size()
-        small = self._base_img.scaled(max(200, box.width() - 8), max(160, box.height() - 8),
-                                      Qt.AspectRatioMode.KeepAspectRatio,
-                                      Qt.TransformationMode.SmoothTransformation)
-        shown = small if self.chk_before.isChecked() else apply_adjust(small, self.adjust_panel.params())
-        self.preview.setPixmap(QPixmap.fromImage(shown))
-        tag = "ảnh gốc" if self.chk_before.isChecked() else "sau khi chỉnh"
-        self.info_label.setText(f"{os.path.basename(path)} · {w} × {h} px · đang xem {tag}")
+        key = (path, box.width(), box.height())
+        if key != self._small_key:          # chỉ thu nhỏ lại khi đổi ảnh hoặc đổi cỡ khung
+            self._small = self._base_img.scaled(max(200, box.width() - 8), max(160, box.height() - 8),
+                                                Qt.AspectRatioMode.KeepAspectRatio,
+                                                Qt.TransformationMode.SmoothTransformation)
+            self._small_key = key
+        small = self._small
+        mode = self._view_mode()
+        if mode == "before":
+            pm = QPixmap.fromImage(small)
+        else:
+            pm = QPixmap.fromImage(apply_adjust(small, self.adjust_panel.params()))
+            if mode == "split":
+                self._draw_split(pm, small)
+        self.preview.setPixmap(pm)
+        tag = {"before": "ảnh gốc", "after": "sau khi chỉnh", "split": "trái là ảnh gốc, phải là sau khi chỉnh"}[mode]
+        self.preview_title.setText(os.path.basename(path))
+        self.preview_title.setToolTip(f"Ảnh mẫu: {path}")
+        self.info_label.setText(f"Ảnh mẫu · {w} × {h} px · {tag}")
+
+    @staticmethod
+    def _draw_split(pm: QPixmap, before: QImage):
+        w, h = pm.width(), pm.height()
+        half = w // 2
+        qp = QPainter(pm)
+        qp.drawImage(QRect(0, 0, half, h), before, QRect(0, 0, half, h))
+        qp.fillRect(half - 1, 0, 3, h, QColor(15, 23, 42, 150))
+        qp.fillRect(half, 0, 1, h, QColor(255, 255, 255))
+        font = QFont(qp.font())
+        font.setPixelSize(12)
+        font.setBold(True)
+        qp.setFont(font)
+        qp.setRenderHint(QPainter.RenderHint.Antialiasing)
+        for text, x in (("GỐC", 10), ("SAU CHỈNH", half + 10)):
+            rect = QRect(x, 10, qp.fontMetrics().horizontalAdvance(text) + 18, 24)
+            qp.setPen(Qt.PenStyle.NoPen)
+            qp.setBrush(QColor(15, 23, 42, 170))
+            qp.drawRoundedRect(rect, 12, 12)
+            qp.setPen(QColor(255, 255, 255))
+            qp.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+        qp.end()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.schedule()
+        # Cửa sổ hẹp: lưới ảnh còn một cột và cột chỉnh hẹp lại để nhường chỗ cho ảnh xem trước
+        narrow = self.width() < 1180
+        tiny = self.width() < 900          # cửa sổ ở cỡ nhỏ nhất (1024 × 600)
+        self.left_panel.setFixedWidth(200 if narrow else 292)
+        self.right_panel.setFixedWidth(306 if tiny else 316 if narrow else 356)
+        self._tiny = tiny
+        self.notes.setVisible(bool(self.notes.text()) and not tiny)
+        self.save_row.setDirection(QBoxLayout.Direction.TopToBottom if narrow
+                                   else QBoxLayout.Direction.LeftToRight)
+        self.folder_edit.setVisible(not narrow)
+        self.list_hint.setVisible(not narrow)
+        self.btn_pick.setText("Chọn thư mục…" if narrow else "Chọn thư mục ảnh…")
+        self.btn_all.setText("Tất cả" if narrow else "Chọn tất cả")
+        for key, text in (("split", ("So sánh", "So sánh đôi")), ("after", ("Sau", "Sau chỉnh")),
+                          ("before", ("Gốc", "Ảnh gốc"))):
+            self.view_buttons[key].setText(text[0] if narrow else text[1])
+        self.schedule(120)
 
     # ------------------------------------------------------------------ xuất
     def _on_progress(self, done: int, total: int):
-        self.progress.setRange(0, max(total, 1))
+        total = max(total, 1)
+        self.progress.setRange(0, total)
         self.progress.setValue(done)
+        self.bar_label.setText(f"Đã xử lý ảnh {done}/{total} · {done * 100 // total}%")
+        if done and done < total:
+            left = (time.monotonic() - self._started) / done * (total - done)
+            self.eta_label.setText(f"còn khoảng {max(1, round(left))} giây")
+        else:
+            self.eta_label.setText("đang bắt đầu…" if not done else "")
 
-    def _set_busy(self, busy: bool):
-        self.left_scroll.setEnabled(not busy)
-        self.progress.setVisible(busy)
-        self.progress.setRange(0, 0 if busy else 1)
-        self.btn_cancel.setVisible(busy)
+    def _on_item_done(self, path: str, ok: bool):
+        if ok:
+            self._done.add(path)
+            self._refresh_item(self._items.get(path))
 
     def _cancel(self):
         if self.worker:
             self.worker.cancel()
+            self.eta_label.setText("đang dừng…")
+
+    def _open_out(self):
+        if self._last_out and os.path.isdir(self._last_out) and hasattr(os, "startfile"):
+            os.startfile(self._last_out)
 
     def _on_done(self, results: list):
-        self._set_busy(False)
         ok = [r for r in results if r[1]]
+        stopped = [r for r in results if not r[1] and r[2] == "Đã hủy"]
         fail = [r for r in results if not r[1] and r[2] != "Đã hủy"]
-        msg = f"Đã áp dụng và lưu {len(ok)} ảnh"
+        took = max(1, round(time.monotonic() - self._started))
+        msg = f"✓ Hoàn tất: đã lưu {len(ok)}/{len(results)} ảnh trong {took} giây"
+        if stopped:
+            msg += f" · đã dừng, còn {len(stopped)} ảnh chưa xử lý"
         if fail:
             msg += f" · lỗi {len(fail)}"
+        self.worker = None
+        self._mode, self._pending = "done", ""
+        self._refresh_state()
+        self.bar_label.setText(msg)
+        self.btn_open.setEnabled(bool(ok))
         self.toast.emit(msg)
         if fail:
             lines = [f"• {name}: {why}" for name, _, why in fail[:12]]
             QMessageBox.warning(self, "Một số ảnh lỗi", "\n".join(lines))
-        if ok and self.chk_open.isChecked() and hasattr(os, "startfile"):
-            os.startfile(self._last_out)
-        self.worker = None
+        if ok and self.chk_open.isChecked():
+            self._open_out()

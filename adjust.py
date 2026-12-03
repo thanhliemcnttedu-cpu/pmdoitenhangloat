@@ -5,8 +5,9 @@ Nguyên tắc:
 - Chỉ dùng Qt và Python thuần, không thêm thư viện.
 - Sáng, tương phản, gamma, cân bằng trắng và nhiệt độ là bảng tra 256 giá trị cho từng kênh
   (bytes.translate, rất nhanh).
-- Bão hòa cần trộn kênh nên duyệt từng điểm ảnh (khoảng 11 giây cho 24 megapixel).
-- Ảnh đổi sang RGBA8888 để mọi dòng có cùng độ dài; kênh alpha được giữ nguyên.
+- Bão hòa và độ nét dùng phép vẽ chồng của Qt (chạy bằng mã máy, không duyệt từng điểm ảnh
+  bằng Python): ảnh mới = ảnh + mức * (ảnh - ảnh tham chiếu), tham chiếu là bản xám hoặc bản mờ.
+- Ảnh xử lý ở dạng RGB32; kênh alpha (nếu có) được tách ra và gắn lại nguyên vẹn.
 - Kích thước ảnh không đổi.
 """
 
@@ -14,7 +15,8 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, fields
 
-from PySide6.QtGui import QImage
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QImage, QPainter
 
 
 @dataclass
@@ -28,12 +30,14 @@ class AdjustParams:
     gain_g: float = 1.0
     gain_b: float = 1.0
     auto: bool = False       # tự tính sáng/tương phản/gamma cho từng ảnh theo chính ảnh đó
+    sharpen: int = 0         # 0 .. 100: làm nét (unsharp mask)
 
     def is_identity(self) -> bool:
         return (self.brightness == 0 and self.contrast == 0 and abs(self.gamma - 1.0) < 1e-3
                 and self.saturation == 0 and self.temperature == 0
                 and abs(self.gain_r - 1.0) < 1e-3 and abs(self.gain_g - 1.0) < 1e-3
-                and abs(self.gain_b - 1.0) < 1e-3 and not self.auto)
+                and abs(self.gain_b - 1.0) < 1e-3 and not self.auto
+                and self.sharpen == 0)
 
 
 def params_to_dict(p: AdjustParams) -> dict:
@@ -54,6 +58,7 @@ def params_from_dict(data: dict | None) -> AdjustParams:
     p.gain_g = max(0.5, min(1.8, float(p.gain_g)))
     p.gain_b = max(0.5, min(1.8, float(p.gain_b)))
     p.auto = bool(p.auto)
+    p.sharpen = max(0, min(100, int(p.sharpen)))
     return p
 
 
@@ -95,11 +100,30 @@ def _gain_table(table: bytes, gain: float) -> bytes:
     return bytes(max(0, min(255, round(v * gain))) for v in table)
 
 
-def _sample_pixels(img: QImage, step: int = 16) -> tuple[list[int], list[int], list[int]]:
-    """Lấy mẫu điểm ảnh (R, G, B) để phân tích, không đọc hết điểm ảnh."""
-    rgba = img.convertToFormat(QImage.Format.Format_RGBA8888)
-    data = bytes(rgba.constBits())
-    return list(data[0::4][::step]), list(data[1::4][::step]), list(data[2::4][::step])
+def _sample_pixels(img: QImage, size: int = 320) -> tuple[list[int], list[int], list[int]]:
+    """Lấy mẫu điểm ảnh (R, G, B) để phân tích: thu ảnh về cỡ nhỏ rồi đọc, rất nhanh."""
+    if max(img.width(), img.height()) > size + 80:
+        img = img.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio,
+                         Qt.TransformationMode.FastTransformation)
+    rgb = img.convertToFormat(_RGB32)     # giữ biến: vùng nhớ phải còn sống khi đọc
+    data = bytes(rgb.constBits())
+    return list(data[2::4]), list(data[1::4]), list(data[0::4])
+
+
+def sharpness(img: QImage) -> float | None:
+    """Độ nét ước lượng: chênh lệch trung bình giữa hai điểm ảnh kề nhau ở vùng giữa ảnh.
+
+    Chỉ có nghĩa với ảnh ở kích thước gốc; ảnh nhỏ (đã thu) trả về None.
+    """
+    from operator import sub
+
+    w, h = img.width(), img.height()
+    if min(w, h) < 1200:
+        return None
+    cw, ch = 768, 768
+    gray = img.copy((w - cw) // 2, (h - ch) // 2, cw, ch).convertToFormat(QImage.Format.Format_Grayscale8)
+    data = bytes(gray.constBits())[:gray.bytesPerLine() * ch]
+    return sum(map(abs, map(sub, data[1:], data[:-1]))) / (len(data) - 1)
 
 
 def analyse(img: QImage) -> tuple[int, int, float]:
@@ -114,7 +138,7 @@ def analyse(img: QImage) -> tuple[int, int, float]:
 
 
 def auto_enhance(img: QImage) -> tuple[AdjustParams, list[str]]:
-    """Phân tích ảnh như một nhiếp ảnh gia: tìm chỗ tối, thiếu sáng, ngả màu, nhạt màu.
+    """Phân tích ảnh như một nhiếp ảnh gia: tìm chỗ tối, thiếu sáng, ngả màu, nhạt màu, kém nét.
 
     Trả về (thông số đề xuất, danh sách nhận xét bằng tiếng Việt).
     """
@@ -183,6 +207,15 @@ def auto_enhance(img: QImage) -> tuple[AdjustParams, list[str]]:
     else:
         notes.append("Độ bão hòa vừa phải.")
 
+    # 5) Độ nét: ảnh mềm thì làm nét; ảnh rất tối làm nhẹ hơn để không nổi hạt nhiễu
+    edge = sharpness(img)
+    if edge is not None:
+        level = 40 if edge < 1.5 else 25 if edge < 3.0 else 12 if edge < 5.0 else 0
+        if level and mean < 80:
+            level //= 2
+        p.sharpen = level
+        notes.append("Ảnh hơi mềm: đã làm nét." if level else "Độ nét tốt.")
+
     return p, notes
 
 
@@ -197,39 +230,60 @@ def auto_params(img: QImage) -> AdjustParams:
     return p
 
 
-def _apply_saturation(buf: bytearray, saturation: int) -> None:
-    """Trộn mỗi kênh với độ sáng của điểm ảnh: âm = nhạt dần, dương = đậm hơn.
+_RGB32 = QImage.Format.Format_RGB32
+_PLUS = QPainter.CompositionMode.CompositionMode_Plus
+SHARPEN_GAIN = 1.5      # sharpen=100 tương ứng mức unsharp 150%
 
-    Dùng map() của C và bảng tra hai chiều (độ sáng x giá trị kênh).
-    """
-    from array import array
-    from itertools import repeat
-    from operator import add, lshift, mul, rshift
 
-    k = 1.0 + max(-100, min(100, saturation)) / 100.0
-    k256 = round(k * 256)
-    table = bytearray(65536)
-    for y in range(256):
-        base = y << 8
-        for c in range(256):
-            v = y + (((c - y) * k256) >> 8)
-            table[base + c] = 0 if v < 0 else (255 if v > 255 else v)
-    table = bytes(table)
+def _add(dst: QImage, src: QImage, amount: float) -> None:
+    """dst = dst + amount * src (kẹp ở 255)."""
+    qp = QPainter(dst)
+    qp.setCompositionMode(_PLUS)
+    while amount > 1e-3:
+        qp.setOpacity(min(1.0, amount))
+        qp.drawImage(0, 0, src)
+        amount -= 1.0
+    qp.end()
 
-    r = bytes(buf[0::4])
-    g = bytes(buf[1::4])
-    b = bytes(buf[2::4])
-    luma_sum = map(add, map(add, map(mul, r, repeat(77)), map(mul, g, repeat(150))),
-                   map(mul, b, repeat(29)))
-    luma = bytes(map(rshift, luma_sum, repeat(8)))
-    row_base = array("H", map(lshift, luma, repeat(8)))
 
-    def mix(channel: bytes) -> bytes:
-        return bytes(map(table.__getitem__, map(add, row_base, channel)))
+def _minus(a: QImage, b: QImage) -> QImage:
+    """max(0, a - b) theo từng kênh: đảo a, cộng b, đảo lại."""
+    out = a.copy()
+    out.invertPixels()
+    _add(out, b, 1.0)
+    out.invertPixels()
+    return out
 
-    buf[0::4] = mix(r)
-    buf[1::4] = mix(g)
-    buf[2::4] = mix(b)
+
+def _push_away(img: QImage, ref: QImage, amount: float) -> QImage:
+    """img + amount * (img - ref): đẩy ảnh ra xa ảnh tham chiếu (đậm màu hơn, nét hơn)."""
+    out = img.copy()
+    _add(out, _minus(img, ref), amount)
+    out.invertPixels()
+    _add(out, _minus(ref, img), amount)
+    out.invertPixels()
+    return out
+
+
+def _blurred(img: QImage) -> QImage:
+    """Bản mờ nhẹ: thu nhỏ rồi phóng lại. Hệ số theo cỡ ảnh để xem trước giống ảnh xuất."""
+    w, h = img.width(), img.height()
+    s = min(8.0, max(2.0, w / 600.0))
+    small = img.scaled(max(1, round(w / s)), max(1, round(h / s)), Qt.AspectRatioMode.IgnoreAspectRatio,
+                       Qt.TransformationMode.SmoothTransformation)
+    return small.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation).convertToFormat(_RGB32)
+
+
+def _apply_luts(img: QImage, red: bytes, green: bytes, blue: bytes) -> QImage:
+    """Áp bảng tra cho từng kênh của ảnh RGB32 (bộ nhớ xếp B, G, R, A)."""
+    width, height = img.width(), img.height()
+    buf = bytearray(img.constBits())
+    identity = bytes(range(256))
+    for offset, table in ((0, blue), (1, green), (2, red)):
+        if table != identity:
+            buf[offset::4] = buf[offset::4].translate(table)
+    return QImage(buf, width, height, width * 4, _RGB32).copy()
 
 
 def apply_adjust(img: QImage, p: AdjustParams) -> QImage:
@@ -244,26 +298,54 @@ def apply_adjust(img: QImage, p: AdjustParams) -> QImage:
         high = max(high, low + 1)
         gamma = max(gamma, auto.gamma)
     base = build_lut(p.brightness, p.contrast, gamma, low, high)
+    tables = [_gain_table(base, g) for g in (p.gain_r, p.gain_g, p.gain_b)]
+    if p.temperature:
+        red_t, blue_t = temperature_luts(p.temperature)
+        tables[0] = bytes(red_t[v] for v in tables[0])
+        tables[2] = bytes(blue_t[v] for v in tables[2])
 
-    out = img.convertToFormat(QImage.Format.Format_RGBA8888).copy()
-    width, height = out.width(), out.height()
-    buf = bytearray(out.bits())
-    red_t, blue_t = temperature_luts(p.temperature) if p.temperature else (None, None)
-    gains = (p.gain_r, p.gain_g, p.gain_b)
-    for channel in (0, 1, 2):
-        table = _gain_table(base, gains[channel])
-        if p.temperature and channel == 0:
-            table = bytes(red_t[v] for v in table)
-        elif p.temperature and channel == 2:
-            table = bytes(blue_t[v] for v in table)
-        buf[channel::4] = bytes(buf[channel::4]).translate(table)
+    alpha = None
+    if img.hasAlphaChannel():
+        img = img.convertToFormat(QImage.Format.Format_ARGB32)
+        alpha = img.convertToFormat(QImage.Format.Format_Alpha8)
+    out = _apply_luts(img.convertToFormat(_RGB32), *tables)
+
+    gray = None
     if p.saturation:
-        _apply_saturation(buf, p.saturation)
-    return QImage(bytes(buf), width, height, width * 4, QImage.Format.Format_RGBA8888).copy()
+        gray = out.convertToFormat(QImage.Format.Format_Grayscale8).convertToFormat(_RGB32)
+    if p.saturation < 0:                      # nhạt dần: trộn với bản xám
+        qp = QPainter(out)
+        qp.setOpacity(-p.saturation / 100.0)
+        qp.drawImage(0, 0, gray)
+        qp.end()
+    boost = p.saturation / 100.0 if p.saturation > 0 else 0.0
+    sharp = p.sharpen / 100.0 * SHARPEN_GAIN
+    if boost or sharp:
+        # Gộp hai phép "đẩy xa" làm một: tham chiếu là bản xám pha bản mờ theo tỷ lệ
+        ref = gray if boost else None
+        if sharp:
+            blur = _blurred(out)
+            if ref is None:
+                ref = blur
+            else:
+                qp = QPainter(ref)
+                qp.setOpacity(sharp / (boost + sharp))
+                qp.drawImage(0, 0, blur)
+                qp.end()
+            del blur
+        out = _push_away(out, ref, boost + sharp)
+
+    if alpha is not None:
+        out = out.convertToFormat(QImage.Format.Format_ARGB32)
+        out.setAlphaChannel(alpha)
+    return out
 
 
-def export_adjusted(src: str, dest: str, p: AdjustParams) -> tuple[bool, str]:
-    """Chỉnh màu một ảnh và ghi ra dest (giữ nguyên kích thước; JPEG chất lượng 100)."""
+def export_adjusted(src: str, dest: str, p: AdjustParams | None) -> tuple[bool, str]:
+    """Chỉnh màu một ảnh và ghi ra dest (giữ nguyên kích thước; JPEG chất lượng 100).
+
+    p = None: tự phân tích và tự chỉnh riêng cho ảnh này (auto_enhance).
+    """
     import os
 
     from PySide6.QtGui import QImageWriter
@@ -273,6 +355,8 @@ def export_adjusted(src: str, dest: str, p: AdjustParams) -> tuple[bool, str]:
     img = load_image(src)
     if img is None:
         return False, "Không đọc được ảnh"
+    if p is None:
+        p = auto_enhance(img)[0]
     result = apply_adjust(img, p)
     ext = os.path.splitext(dest)[1].lower()
     if ext in (".jpg", ".jpeg"):

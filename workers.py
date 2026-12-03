@@ -145,34 +145,99 @@ class CropWorker(QThread):
         self.completed.emit(results)
 
 
+def _worker_count() -> int:
+    """Số luồng xuất ảnh: theo số nhân và RAM còn trống (mỗi ảnh 24 MP cần khoảng 0,6 GB)."""
+    cpu = os.cpu_count() or 2
+    free_gb = 2.0
+    try:
+        import ctypes
+
+        class _Mem(ctypes.Structure):
+            _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + \
+                       [(n, ctypes.c_ulonglong) for n in ("total", "avail", "a", "b", "c", "d", "e")]
+
+        mem = _Mem()
+        mem.length = ctypes.sizeof(_Mem)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)):
+            free_gb = mem.avail / 2 ** 30
+    except (AttributeError, OSError):
+        pass
+    return max(1, min(4, cpu, int(free_gb / 0.8)))
+
+
 class ColorWorker(QThread):
-    """Xuất ảnh đã chỉnh màu, mỗi ảnh với đúng bộ chỉnh của nó (chạy nền)."""
+    """Xuất ảnh đã chỉnh màu bằng vài luồng song song, mỗi ảnh với đúng bộ chỉnh của nó.
+
+    auto_each=True: không dùng params_map, mỗi ảnh được máy phân tích và chỉnh riêng.
+    """
 
     progress = Signal(int, int)
-    completed = Signal(list)          # danh sách (tên file, thành công, thông báo)
+    item_done = Signal(str, bool)     # đường dẫn ảnh nguồn, thành công
+    completed = Signal(list)          # danh sách (tên file, thành công, thông báo) theo thứ tự files
 
-    def __init__(self, files: list[str], params_map: dict[str, dict], out_dir: str, suffix: str):
+    def __init__(self, files: list[str], params_map: dict[str, dict], out_dir: str, suffix: str,
+                 auto_each: bool = False):
         super().__init__()
         self.files, self.params_map, self.out_dir, self.suffix = files, params_map, out_dir, suffix
+        self.auto_each = auto_each
+        self._cancel = False
+
+    def cancel(self) -> None:
+        self._cancel = True
+
+    def _one(self, src: str) -> tuple[str, bool, str]:
+        from adjust import export_adjusted, params_from_dict
+        name = os.path.basename(src)
+        if self._cancel:
+            return name, False, "Đã hủy"
+        stem, ext = os.path.splitext(name)
+        dest = os.path.join(self.out_dir, f"{stem}{self.suffix}{ext}")
+        params = None if self.auto_each else params_from_dict(self.params_map.get(src))
+        try:
+            ok, msg = export_adjusted(src, dest, params)
+        except (OSError, MemoryError) as exc:
+            ok, msg = False, str(exc) or "Thiếu bộ nhớ"
+        return name, ok, msg
+
+    def run(self):
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        results: dict[str, tuple] = {}
+        total = len(self.files)
+        with ThreadPoolExecutor(_worker_count()) as pool:
+            futures = {pool.submit(self._one, src): src for src in self.files}
+            for done, fut in enumerate(as_completed(futures), 1):
+                src = futures[fut]
+                results[src] = fut.result()
+                self.item_done.emit(src, results[src][1])
+                self.progress.emit(done, total)
+        self.completed.emit([results[src] for src in self.files])
+
+
+class ThumbWorker(QThread):
+    """Đọc ảnh thu nhỏ cho lưới ảnh (JPEG được giải mã thẳng ở cỡ nhỏ nên rất nhanh)."""
+
+    ready = Signal(int, str, object)  # số thế hệ, đường dẫn, QImage
+
+    def __init__(self, gen: int, files: list[str], size: int):
+        super().__init__()
+        self.gen, self.files, self.size = gen, files, size
         self._cancel = False
 
     def cancel(self) -> None:
         self._cancel = True
 
     def run(self):
-        from adjust import export_adjusted, params_from_dict
-        results = []
-        total = len(self.files)
-        for i, src in enumerate(self.files, 1):
+        from PySide6.QtCore import QSize, Qt
+        from PySide6.QtGui import QImageReader
+        for path in self.files:
             if self._cancel:
-                results.append((os.path.basename(src), False, "Đã hủy"))
-                continue
-            stem, ext = os.path.splitext(os.path.basename(src))
-            dest = os.path.join(self.out_dir, f"{stem}{self.suffix}{ext}")
-            try:
-                ok, msg = export_adjusted(src, dest, params_from_dict(self.params_map.get(src)))
-            except OSError as exc:
-                ok, msg = False, str(exc)
-            results.append((os.path.basename(src), ok, msg))
-            self.progress.emit(i, total)
-        self.completed.emit(results)
+                return
+            reader = QImageReader(path)
+            reader.setAutoTransform(True)
+            size = reader.size()
+            if size.isValid():
+                reader.setScaledSize(size.scaled(QSize(self.size, self.size),
+                                                 Qt.AspectRatioMode.KeepAspectRatio))
+            img = reader.read()
+            if not img.isNull():
+                self.ready.emit(self.gen, path, img)

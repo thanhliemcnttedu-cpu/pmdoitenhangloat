@@ -131,6 +131,22 @@ QLabel[role="badge"] {
     font-size: 11.5px;
     font-weight: 600;
 }
+QLabel[role="step"], QLabel[role="stepDone"], QLabel[role="stepActive"] {
+    background: $seg_bg;
+    color: $muted;
+    border-radius: 13px;
+    padding: 5px 13px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QLabel[role="stepDone"] {
+    background: $accent_soft;
+    color: $accent;
+}
+QLabel[role="stepActive"] {
+    background: $accent;
+    color: #FFFFFF;
+}
 QLabel#brandTitle {
     font-size: 14.5px;
     font-weight: 700;
@@ -340,6 +356,18 @@ QListWidget::item:selected {
     background: $accent_soft;
     color: $title;
     font-weight: 600;
+}
+
+QListWidget#thumbs::item {
+    padding: 4px 2px;
+    border: 2px solid transparent;
+    border-radius: 9px;
+}
+QListWidget#thumbs::item:selected {
+    border: 2px solid $accent;
+}
+QListWidget#thumbs {
+    font-size: 11.5px;
 }
 
 QTableWidget, QTableView {
