@@ -1,0 +1,18 @@
+# Kết quả build và bộ cài (bộ cài phát hành qua GitHub Releases)
+build/
+dist/
+release/
+__pycache__/
+*.pyc
+
+# Dữ liệu riêng của máy đang dùng: nhật ký đổi tên, thư mục gần đây, mẫu đã lưu
+logs/
+settings.json
+profiles.json
+
+# Công cụ hỗ trợ lập trình
+.claude/
+.claude-flow/
+.swarm/
+graphify-out/
+r2.txt
