@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 
 from PySide6.QtCore import QThread, Signal
 
@@ -53,19 +54,60 @@ class RenameWorker(QThread):
         self._cancel = True
 
     def run(self):
+        from dataclasses import asdict
+        try:        # không ghi được nhật ký thì không có hoàn tác: dừng trước khi đụng vào file
+            os.makedirs(self.log_dir, exist_ok=True)
+            with tempfile.TemporaryFile(dir=self.log_dir):
+                pass
+        except OSError as exc:
+            failure = rn.ResultItem("Nhật ký", "", False,
+                                    f"Không ghi được nhật ký, chưa đổi file nào: {exc}")
+            self.completed.emit([failure], "", "")
+            return
         results = rn.execute_plan(
             self.plan, self.dest, self.copy_mode, self.src,
             progress=lambda d, t: self.progress.emit(d, t),
             cancel=lambda: self._cancel,
         )
-        from dataclasses import asdict
-        json_path = save_run(self.log_dir, self.src, self.dest, asdict(self.opts),
-                             self.copy_mode, results)
-        txt_path = ""
-        if self.write_txt:
-            txt_path = rn.write_log(self.log_dir, self.src, self.dest, self.opts,
-                                    self.copy_mode, results)
+        json_path = txt_path = ""
+        try:
+            json_path = save_run(self.log_dir, self.src, self.dest, asdict(self.opts),
+                                 self.copy_mode, results)
+            if self.write_txt:
+                txt_path = rn.write_log(self.log_dir, self.src, self.dest, self.opts,
+                                        self.copy_mode, results)
+        except OSError as exc:
+            results.append(rn.ResultItem("Nhật ký", "", False, f"Đã xử lý file nhưng không lưu được nhật ký: {exc}"))
         self.completed.emit(results, json_path, txt_path)
+
+
+def output_path(src: str, out_dir: str, suffix: str) -> str:
+    stem, ext = os.path.splitext(os.path.basename(src))
+    return os.path.join(out_dir, f"{stem}{suffix}{ext}")
+
+
+def check_outputs(files: list[str], out_dir: str, suffix: str) -> tuple[str, str]:
+    """Kiểm tra trước khi xuất ảnh. Trả về (lỗi phải dừng, cảnh báo ghi đè cần hỏi lại)."""
+    bad = [c for c in rn.INVALID_CHARS if c in suffix]
+    if bad:
+        return f"Hậu tố không được chứa ký tự: {' '.join(bad)}", ""
+
+    def real(path: str) -> str:               # đi xuyên lối tắt thư mục (junction) để so đúng file
+        return os.path.normcase(os.path.realpath(path))
+
+    sources = {real(f) for f in files}
+    existing = []
+    for src in files:
+        dest = output_path(src, out_dir, suffix)
+        if real(dest) in sources:
+            return (f"File xuất «{os.path.basename(dest)}» trùng với một ảnh gốc đang chọn.\n"
+                    "Hãy chọn thư mục khác hoặc đổi hậu tố để không ghi đè ảnh gốc."), ""
+        if os.path.exists(dest):
+            existing.append(os.path.basename(dest))
+    if not existing:
+        return "", ""
+    names = ", ".join(existing[:5]) + (" …" if len(existing) > 5 else "")
+    return "", f"\n\n⚠ {len(existing)} file đã có sẵn trong thư mục xuất sẽ bị GHI ĐÈ: {names}"
 
 
 class StampWorker(QThread):
@@ -96,14 +138,13 @@ class StampWorker(QThread):
                 results.append((os.path.basename(src), False, "Đã hủy"))
                 continue
             self.current.emit(src, i, total)
-            stem, ext = os.path.splitext(os.path.basename(src))
-            dest = os.path.join(self.out_dir, f"{stem}{self.suffix}{ext}")
+            dest = output_path(src, self.out_dir, self.suffix)
             file_cfg = stamp.with_override(self.cfg, self.overrides.get(src))
             try:
                 ok, msg = stamp.export_one(src, dest, file_cfg, logo,
                                            adjust_params=_adjust_for(self.adjust_map.get(src)))
-            except OSError as exc:
-                ok, msg = False, str(exc)
+            except Exception as exc:        # một ảnh lỗi (kể cả cv2.error) không được làm treo cả loạt
+                ok, msg = False, str(exc) or "Thiếu bộ nhớ"
             results.append((os.path.basename(src), ok, msg))
             self.progress.emit(i, total)
         self.completed.emit(results)
@@ -134,16 +175,15 @@ class CropWorker(QThread):
                 results.append((os.path.basename(src), False, "Đã hủy"))
                 continue
             self.current.emit(src, i, total)
-            stem, ext = os.path.splitext(os.path.basename(src))
-            dest = os.path.join(self.out_dir, f"{stem}{self.suffix}{ext}")
+            dest = output_path(src, self.out_dir, self.suffix)
             # Ảnh có vùng riêng dùng vùng của nó; ảnh khác dùng vùng mặc định
             cx, cy, zoom = p.get("regions", {}).get(src, (p["cx"], p["cy"], p["zoom"]))
             try:
                 ok, msg = crop.export_one(src, dest, p["rw"], p["rh"], zoom, cx, cy, p["out_width"],
                                           mode=p.get("mode", "crop"), fill=p.get("fill", "#FFFFFF"),
                                           adjust_params=_adjust_for(p.get("adjust_map", {}).get(src)))
-            except OSError as exc:
-                ok, msg = False, str(exc)
+            except Exception as exc:
+                ok, msg = False, str(exc) or "Thiếu bộ nhớ"
             results.append((os.path.basename(src), ok, msg))
             self.progress.emit(i, total)
         self.completed.emit(results)
@@ -197,14 +237,13 @@ class ColorWorker(QThread):
         name = os.path.basename(src)
         if self._cancel:
             return name, False, "Đã hủy"
-        stem, ext = os.path.splitext(name)
-        dest = os.path.join(self.out_dir, f"{stem}{self.suffix}{ext}")
-        params = None if self.auto_each else params_from_dict(self.params_map.get(src))
+        dest = output_path(src, self.out_dir, self.suffix)
         info: dict = {}
         try:
+            params = None if self.auto_each else params_from_dict(self.params_map.get(src))
             ok, msg = export_adjusted(src, dest, params, match=self.match, extras=self.extras,
                                       on_step=lambda i: self.stage.emit(src, i), report=info)
-        except (OSError, MemoryError) as exc:
+        except Exception as exc:
             ok, msg = False, str(exc) or "Thiếu bộ nhớ"
         self.report.emit(src, ok, info if ok else {"error": msg})
         return name, ok, msg
@@ -249,7 +288,7 @@ class CullWorker(QThread):
                 return path, None, None
             info = cull.analyse_image(img)
             info.update(cull.eye_check(path))
-        except (OSError, MemoryError):
+        except Exception:
             return path, None, None
         return path, info, img.scaled(self.thumb, self.thumb, Qt.AspectRatioMode.KeepAspectRatio,
                                       Qt.TransformationMode.SmoothTransformation)

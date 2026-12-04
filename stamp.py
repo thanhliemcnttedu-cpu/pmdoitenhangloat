@@ -266,7 +266,7 @@ def export_one(src: str, dest: str, cfg: StampConfig, logo: QImage | None,
         return False, "Kích thước đầu ra khác ảnh gốc"
     os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
     writer = QImageWriter(dest)
-    if ext in (".jpg", ".jpeg"):
+    if ext in (".jpg", ".jpeg", ".webp"):
         writer.setQuality(100)
     if not writer.write(result):
         return False, writer.errorString() or "Không ghi được file"

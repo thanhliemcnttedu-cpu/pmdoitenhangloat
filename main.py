@@ -227,6 +227,7 @@ class MainWindow(QMainWindow):
         self.proxy = PlanProxy()
         self.proxy.setSourceModel(self.model)
         self.plan_gen = 0
+        self.plan_dirty = False           # thiết lập đã đổi mà bảng xem trước chưa tính lại xong
         self.plan_workers: list[PlanWorker] = []
         self.rename_worker: RenameWorker | None = None
         self.hist_runs: list[dict] = []
@@ -410,7 +411,13 @@ class MainWindow(QMainWindow):
             grid.addWidget(card, i // 3, i % 3)
         v.addLayout(grid)
         v.addStretch(1)
-        return page
+        # màn hình thấp: cuộn trang chủ thay vì ép các thẻ chức năng chồng lên nhau
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(page)
+        return scroll
 
     def _page_rename(self) -> QWidget:
         page = QWidget()
@@ -870,6 +877,19 @@ class MainWindow(QMainWindow):
             self.btn_fullscreen.setText("Thoát toàn màn hình (F11)")
 
     def closeEvent(self, event):
+        running = [w for w in (self.rename_worker, self.stamp_page.worker, self.crop_page.worker,
+                               self.color_page.worker) if w is not None and w.isRunning()]
+        if running:
+            ask = QMessageBox.question(self, "Đang xử lý",
+                                       "Phần mềm đang xử lý file. Dừng lại rồi thoát?\n"
+                                       "File đã xử lý xong vẫn được giữ.")
+            if ask != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+        for worker in running:
+            worker.cancel()
+        for worker in running + list(self.plan_workers):
+            worker.wait()                 # đóng khi luồng còn chạy sẽ làm phần mềm sập và hỏng file
         self.stamp_page.save_state()
         self.crop_page.save_state()
         super().closeEvent(event)
@@ -1003,10 +1023,14 @@ class MainWindow(QMainWindow):
         """Hẹn tính lại kế hoạch sau 300 ms. Gõ liên tục sẽ không làm giao diện bị giật."""
         self._update_mode_page()
         self._update_numbering_enabled()
+        self.plan_dirty = True
+        self.plan_gen += 1                # bỏ kết quả của lần tính đang chạy dở
+        self.btn_rename.setEnabled(False)
         self.plan_timer.start()
 
     def _start_plan(self):
         if not os.path.isdir(self.src_folder):
+            self.plan_dirty = False
             self.model.set_items([])
             self._set_status("Chọn thư mục cần đổi tên để bắt đầu.")
             return
@@ -1027,8 +1051,10 @@ class MainWindow(QMainWindow):
         if gen != self.plan_gen:
             return  # kết quả đã cũ, có kết quả mới hơn đang chạy
         if error:
+            self.model.set_items([])
             self.toast(f"Lỗi đọc thư mục: {error}")
             return
+        self.plan_dirty = False
         self.model.set_items(items)
         self.table.scrollToTop()
 
@@ -1039,7 +1065,7 @@ class MainWindow(QMainWindow):
         self._set_status(
             f"Đổi: {s['change']}  ·  Trùng: {s['dup']}  ·  Không đổi: {s['same']}  ·  "
             f"Lỗi: {s['error']}  ·  Bỏ chọn: {s['disabled']}")
-        self.btn_rename.setEnabled(s["change"] > 0 and not self._busy())
+        self.btn_rename.setEnabled(s["change"] > 0 and not self._busy() and not self.plan_dirty)
 
     def _set_status(self, text: str):
         self.status_label.setText(text)
@@ -1058,6 +1084,9 @@ class MainWindow(QMainWindow):
         if not dest:
             self.toast("Hãy chọn nơi xuất file ra.")
             return
+        if self.plan_dirty:
+            self.toast("Đang cập nhật bảng xem trước, hãy bấm lại sau giây lát.")
+            return
         s = self.model.summary()
         if s["change"] == 0:
             self.toast("Không có file nào cần đổi tên.")
@@ -1069,8 +1098,16 @@ class MainWindow(QMainWindow):
         box.setWindowTitle("Xác nhận đổi tên")
         box.setIcon(QMessageBox.Icon.Question)
         box.setText(f"Sẽ {action} {s['change']} file.")
+        in_place = sum(1 for i in self.model.items
+                       if i.enabled and i.will_change and rn._in_place(i))
+        warning = ""
+        if copy_mode and in_place:
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setText(f"Sẽ xử lý {s['change']} file.")
+            warning = (f"LƯU Ý: {in_place} file nằm sẵn trong thư mục đích sẽ được ĐỔI TÊN TRỰC TIẾP, "
+                       "không giữ bản gốc. Muốn giữ bản gốc, hãy chọn một thư mục xuất khác.\n\n")
         box.setInformativeText(
-            f"Từ: {self.src_folder}\nTới: {dest}\n\n"
+            f"Từ: {self.src_folder}\nTới: {dest}\n\n{warning}"
             "File đã bỏ chọn sẽ được giữ nguyên. Lần đổi tên này có thể hoàn tác sau.")
         ok_btn = box.addButton("Đổi tên", QMessageBox.ButtonRole.AcceptRole)
         box.addButton("Hủy", QMessageBox.ButtonRole.RejectRole)
@@ -1293,7 +1330,8 @@ class MainWindow(QMainWindow):
         if not self.model.items:
             self.toast("Chưa có danh sách để xuất.")
             return
-        default = os.path.join(BASE_DIR, f"xem_truoc_{_dt.datetime.now():%Y%m%d_%H%M%S}.csv")
+        folder = self.current_dest() or self.src_folder or os.path.expanduser("~")
+        default = os.path.join(folder, f"xem_truoc_{_dt.datetime.now():%Y%m%d_%H%M%S}.csv")
         path, _ = QFileDialog.getSaveFileName(
             self, "Xuất danh sách xem trước", default, "CSV (*.csv);;Văn bản (*.txt)")
         if not path:
@@ -1301,17 +1339,21 @@ class MainWindow(QMainWindow):
         header = ["STT", "Tên gốc", "Tên mới", "Trạng thái", "Ghi chú"]
         status_text = {"ok": "Sẵn sàng", "renamed_dup": "Trùng (đã thêm số)",
                        "unchanged": "Không đổi", "error": "Lỗi"}
-        with open(path, "w", encoding="utf-8-sig", newline="") as fh:
-            if path.lower().endswith(".csv"):
-                writer = csv.writer(fh)
-                writer.writerow(header)
-                for i, it in enumerate(self.model.items, 1):
-                    writer.writerow([i, it.old_name, it.new_name, status_text.get(it.status, it.status),
-                                     it.message if it.status == "error" else ""])
-            else:
-                fh.write("\t".join(header) + "\n")
-                for i, it in enumerate(self.model.items, 1):
-                    fh.write(f"{i}\t{it.old_name}\t{it.new_name}\t{status_text.get(it.status, it.status)}\n")
+        try:
+            with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+                if path.lower().endswith(".csv"):
+                    writer = csv.writer(fh)
+                    writer.writerow(header)
+                    for i, it in enumerate(self.model.items, 1):
+                        writer.writerow([i, it.old_name, it.new_name, status_text.get(it.status, it.status),
+                                         it.message if it.status == "error" else ""])
+                else:
+                    fh.write("\t".join(header) + "\n")
+                    for i, it in enumerate(self.model.items, 1):
+                        fh.write(f"{i}\t{it.old_name}\t{it.new_name}\t{status_text.get(it.status, it.status)}\n")
+        except OSError as exc:
+            QMessageBox.warning(self, "Không xuất được", str(exc))
+            return
         self.toast(f"Đã xuất {len(self.model.items)} dòng.")
 
     # ================================================================ kiểm tra quy chuẩn
@@ -1415,7 +1457,7 @@ class MainWindow(QMainWindow):
             self._place_toast()
 
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 
 
 def main():

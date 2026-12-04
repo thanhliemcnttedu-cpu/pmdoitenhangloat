@@ -4,6 +4,7 @@ dist/
 release/
 __pycache__/
 *.pyc
+.venv/
 
 # Dữ liệu riêng của máy đang dùng: nhật ký đổi tên, thư mục gần đây, mẫu đã lưu
 logs/

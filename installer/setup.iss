@@ -3,7 +3,7 @@
 ; Trước đó phải có dist\DoiTenVaCatAnh\ do PyInstaller tạo (installer\app.spec).
 
 #define AppName "Đổi tên và cắt ảnh"
-#define AppVersion "1.4.0"
+#define AppVersion "1.4.1"
 #define AppExe "DoiTenVaCatAnh.exe"
 #define Img "..\assets\installer"
 

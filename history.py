@@ -9,13 +9,13 @@ Mỗi lần đổi tên lưu một file JSON trong thư mục logs/. Nhờ đó 
 from __future__ import annotations
 
 import datetime as _dt
+import filecmp
 import glob
 import json
 import os
-import shutil
 import uuid
 
-from renamer import ResultItem
+from renamer import ResultItem, move_in_two_phases
 
 PREFIX = "doi_ten_"
 
@@ -103,37 +103,50 @@ def undo_run(path: str, include_copies: bool = False) -> dict:
 
     restored = 0
     removed = 0
+    retry = False             # còn file có thể hoàn tác ở lần sau
     kept: list[str] = []      # bản sao được giữ lại theo lựa chọn của người dùng (không phải lỗi)
     problems: list[str] = []  # lỗi thật sự: không hoàn tác được
-    for it in reversed(data.get("items", [])):
-        if not it.get("ok"):
-            continue
-        action, src, dst = it.get("action"), it.get("src", ""), it.get("dst", "")
-        if action in ("rename", "move"):
-            if not os.path.exists(dst):
-                problems.append(f"Không còn ở vị trí mới: {dst}")
-                continue
-            if os.path.exists(src):
-                problems.append(f"Đã có file ở vị trí cũ, không hoàn tác: {src}")
-                continue
-            try:
-                os.makedirs(os.path.dirname(src), exist_ok=True)
-                shutil.move(dst, src)
-                restored += 1
-            except OSError as exc:
-                problems.append(f"{dst}: {exc}")
-        elif action == "copy":
-            if not include_copies:
-                kept.append(dst)
-                continue
-            if os.path.exists(dst):
-                try:
-                    os.remove(dst)
-                    removed += 1
-                except OSError as exc:
-                    problems.append(f"{dst}: {exc}")
+    todo = [it for it in reversed(data.get("items", [])) if it.get("ok") and not it.get("undone")]
 
-    data["undone"] = True
+    moves = [it for it in todo if it.get("action") in ("rename", "move")]
+
+    def report(index: int, ok: bool, message: str) -> None:
+        nonlocal restored, retry
+        it = moves[index]
+        if ok:
+            it["undone"] = True
+            restored += 1
+        elif not os.path.exists(it.get("dst", "")):
+            problems.append(f"Không còn ở vị trí mới ({message}): {it.get('dst', '')}")
+        else:
+            retry = True
+            problems.append(f"{message}, không hoàn tác: {it.get('src', '')}")
+
+    # Đưa về cùng lúc qua tên tạm: đổi hoa/thường, dịch số, hoán đổi đều hoàn tác được.
+    move_in_two_phases([(it.get("dst", ""), it.get("src", "")) for it in moves], report)
+
+    for it in todo:
+        if it.get("action") != "copy":
+            continue
+        src, dst = it.get("src", ""), it.get("dst", "")
+        if not include_copies:
+            kept.append(dst)
+            continue
+        if not os.path.exists(dst):
+            continue
+        try:
+            # chỉ xóa khi nội dung còn y hệt file gốc: xóa xong không mất gì
+            if not (os.path.isfile(src) and filecmp.cmp(src, dst, shallow=False)):
+                problems.append(f"Giữ lại vì file gốc không còn hoặc nội dung đã khác: {dst}")
+                continue
+            os.remove(dst)
+            it["undone"] = True
+            removed += 1
+        except OSError as exc:
+            retry = True
+            problems.append(f"{dst}: {exc}")
+
+    data["undone"] = not retry
     data["undone_at"] = _dt.datetime.now().isoformat(timespec="seconds")
     data["undo_report"] = {"restored": restored, "removed": removed, "kept": len(kept),
                            "problems": len(problems)}

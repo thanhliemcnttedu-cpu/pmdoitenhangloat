@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 import stamp
 from store import SettingsStore
 from widgets import FloatBox, IntBox
-from workers import StampWorker
+from workers import StampWorker, check_outputs
 
 POS_ORDER = ["tl", "tc", "tr", "ml", "mc", "mr", "bl", "bc", "br"]
 OUT_DIR_NAME = "anh_da_dong_dau"
@@ -1052,9 +1052,18 @@ class StampPage(QWidget):
         if not cfg.text.strip() and not cfg.logo_path:
             self.toast.emit("Hãy nhập chữ hoặc chọn logo PNG trước khi đóng dấu.")
             return
+        if cfg.logo_path and stamp.load_logo(cfg.logo_path) is None:
+            QMessageBox.warning(self, "Không đọc được logo",
+                                f"Không mở được file logo:\n{cfg.logo_path}\n\nHãy chọn lại logo hoặc bỏ logo.")
+            return
+        error, overwrite = check_outputs(files, out_dir, suffix)
+        if error:
+            QMessageBox.warning(self, "Tránh ghi đè", error)
+            return
         chosen = set(files)
         overrides = {f: ov for f, ov in self.overrides.items() if f in chosen}
         extra = f"\nTrong đó {len(overrides)} ảnh dùng vị trí riêng." if overrides else ""
+        extra += overwrite
         if QMessageBox.question(self, "Xác nhận đóng dấu",
                                 f"Đóng dấu {len(files)} ảnh và lưu vào:\n{out_dir}{extra}") \
                 != QMessageBox.StandardButton.Yes:

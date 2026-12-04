@@ -26,7 +26,7 @@ from adjust import (EXTRAS, GROUP_NAMES, TARGET_MEAN, AdjustParams, apply_adjust
                     params_from_dict, params_to_dict)
 from adjust_panel import AdjustPanel
 from run_view import RunView
-from workers import ColorWorker, ThumbWorker
+from workers import ColorWorker, ThumbWorker, check_outputs
 
 OUT_DIR_NAME = "anh_da_chinh_mau"
 EDITS_KEY = "color_edits"
@@ -933,6 +933,13 @@ class ColorPage(QWidget):
             QMessageBox.warning(self, "Tránh ghi đè",
                                 "Thư mục xuất trùng thư mục ảnh gốc và không có hậu tố.\n"
                                 "Hãy chọn thư mục khác hoặc thêm hậu tố để không ghi đè ảnh gốc.")
+            return
+        error, overwrite = check_outputs(files, out_dir, suffix)
+        if error:
+            QMessageBox.warning(self, "Tránh ghi đè", error)
+            return
+        if overwrite and QMessageBox.question(self, "Xác nhận ghi đè", overwrite.strip() + "\n\nTiếp tục?") \
+                != QMessageBox.StandardButton.Yes:
             return
         auto_each = self._pending == "auto"
         match = float(self.sl_target.value()) if self._pending == "match" else None

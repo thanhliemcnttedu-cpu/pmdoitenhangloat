@@ -468,6 +468,7 @@ def apply_adjust(img: QImage, p: AdjustParams, on_detail=None) -> QImage:
         tables[0] = bytes(red_t[v] for v in tables[0])
         tables[2] = bytes(blue_t[v] for v in tables[2])
 
+    color_space = img.colorSpace()            # các bước dưới dựng ảnh mới, phải gắn lại hồ sơ màu
     alpha = None
     if img.hasAlphaChannel():
         img = img.convertToFormat(QImage.Format.Format_ARGB32)
@@ -512,6 +513,8 @@ def apply_adjust(img: QImage, p: AdjustParams, on_detail=None) -> QImage:
     if alpha is not None:
         out = out.convertToFormat(QImage.Format.Format_ARGB32)
         out.setAlphaChannel(alpha)
+    if color_space.isValid():
+        out.setColorSpace(color_space)
     return out
 
 
@@ -628,7 +631,7 @@ def export_adjusted(src: str, dest: str, p: AdjustParams | None,
         result = result.convertToFormat(QImage.Format.Format_RGB888)
     os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
     writer = QImageWriter(dest)
-    if ext in (".jpg", ".jpeg"):
+    if ext in (".jpg", ".jpeg", ".webp"):
         writer.setQuality(100)
     if not writer.write(result):
         return False, writer.errorString() or "Không ghi được file"

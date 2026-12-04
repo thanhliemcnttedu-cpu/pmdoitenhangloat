@@ -49,7 +49,8 @@ def install(target: str, desktop: bool, startmenu: bool, progress=None) -> None:
         raise OSError(f"{sc.APP_NAME} đang chạy. Hãy đóng phần mềm rồi cài lại.")
     os.makedirs(target, exist_ok=True)
     old_internal = os.path.join(target, "_internal")
-    if os.path.isdir(old_internal):          # cài đè: dọn thư viện bản cũ để không lẫn tệp
+    ours = any(os.path.isfile(os.path.join(target, n)) for n in (sc.APP_EXE, sc.UNINSTALL_EXE))
+    if ours and os.path.isdir(old_internal):  # cài đè lên bản của mình: dọn thư viện cũ để không lẫn tệp
         shutil.rmtree(old_internal)
     with zipfile.ZipFile(PAYLOAD) as zf:
         names = zf.namelist()

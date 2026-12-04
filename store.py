@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 
 # Các hồ sơ có sẵn. Chỉ ghi các khóa cần thay đổi so với mặc định.
 PRESETS: dict[str, dict] = {
@@ -36,9 +37,15 @@ class JsonStore:
 
     def read(self, default):
         try:
-            with open(self.path, encoding="utf-8") as fh:
+            with open(self.path, encoding="utf-8-sig") as fh:     # chấp nhận file có BOM (sửa bằng Notepad)
                 return json.load(fh)
-        except (OSError, ValueError):
+        except OSError:
+            return default
+        except ValueError:
+            try:                    # file hỏng: giữ lại một bản trước khi lần lưu sau ghi đè
+                shutil.copyfile(self.path, self.path + ".bak")
+            except OSError:
+                pass
             return default
 
     def write(self, data) -> None:
@@ -92,14 +99,24 @@ class SettingsStore(JsonStore):
 
     def set(self, key: str, value) -> None:
         self.data[key] = value
-        self.write(self.data)
+        self._save()
+
+    def _save(self) -> None:
+        try:
+            self.write(self.data)
+        except OSError:
+            pass                    # không lưu được thiết lập thì phần mềm vẫn chạy tiếp
+
+    def _recent(self) -> list[str]:
+        recent = self.data.get("recent")
+        return [f for f in recent if isinstance(f, str)] if isinstance(recent, list) else []
 
     def recent_folders(self) -> list[str]:
-        return [f for f in self.data.get("recent", []) if os.path.isdir(f)]
+        return [f for f in self._recent() if os.path.isdir(f)]
 
     def add_recent(self, folder: str) -> None:
         folder = os.path.abspath(folder)
-        recent = [f for f in self.data.get("recent", []) if f != folder]
+        recent = [f for f in self._recent() if f != folder]
         recent.insert(0, folder)
         self.data["recent"] = recent[: self.MAX_RECENT]
-        self.write(self.data)
+        self._save()

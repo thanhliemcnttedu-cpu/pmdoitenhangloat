@@ -14,8 +14,8 @@ from PySide6.QtGui import (QColor, QFont, QFontDatabase, QGuiApplication, QImage
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 OUT = os.path.join(ROOT, "assets", "installer")
-VERSION = sys.argv[1] if len(sys.argv) > 1 else "1.4.0"
-FEATURES = ["Đổi tên hàng loạt", "Kiểm tra quy chuẩn", "Đóng dấu ảnh", "Chỉnh màu ảnh", "Crop theo tỷ lệ"]
+VERSION = sys.argv[1] if len(sys.argv) > 1 else "1.4.1"
+FEATURES = ["Đổi tên hàng loạt", "Kiểm tra quy chuẩn", "Lọc ảnh", "Đóng dấu ảnh", "Chỉnh màu ảnh", "Crop theo tỷ lệ"]
 SCALES = (100, 150, 200, 250)
 SS = 2  # vẽ lớn gấp đôi rồi thu nhỏ để nét mịn
 
@@ -73,7 +73,7 @@ def draw_wizard(scale: int) -> QImage:
     p.drawText(pill, Qt.AlignmentFlag.AlignCenter, label)
 
     # Danh sách chức năng có dấu tích
-    y = 212 * k
+    y = 204 * k
     for text in FEATURES:
         cx, cy, r = 24 * k, y + 6 * k, 5.5 * k
         p.setPen(Qt.PenStyle.NoPen)
@@ -91,7 +91,7 @@ def draw_wizard(scale: int) -> QImage:
         p.setFont(font(9.6 * k, QFont.Weight.Medium))
         p.drawText(QRectF(36 * k, y - 1 * k, w - 40 * k, 14 * k),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
-        y += 18.5 * k
+        y += 17 * k
     p.end()
     return img.scaled(w // SS, h // SS, Qt.AspectRatioMode.IgnoreAspectRatio,
                       Qt.TransformationMode.SmoothTransformation)

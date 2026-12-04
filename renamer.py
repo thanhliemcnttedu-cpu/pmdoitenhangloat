@@ -488,42 +488,16 @@ def execute_plan(plan: list[PlanItem], dest_folder: str, copy_mode: bool,
     in_place = [i for i in todo if _in_place(i)]
     others = [i for i in todo if not _in_place(i)]
 
-    # Pha 1: đổi sang tên tạm cho file đổi tại chỗ.
-    temps: dict[int, str] = {}
-    stage_ok: list[PlanItem] = []
-    for item in in_place:
-        tmp = os.path.join(os.path.dirname(item.src_path), f".__rn_{uuid.uuid4().hex}.tmp")
-        try:
-            os.rename(item.src_path, tmp)
-            temps[id(item)] = tmp
-            stage_ok.append(item)
-        except OSError as exc:
-            results.append(ResultItem(item.old_name, item.new_name, False, str(exc),
-                                      item.src_path, item.dst_path))
-            tick()
-
-    # Pha 2: đổi từ tên tạm sang tên mới.
-    for item in stage_ok:
-        tmp = temps[id(item)]
-        if cancelled():
-            _restore(tmp, item.src_path)
-            results.append(ResultItem(item.old_name, item.new_name, False, "Đã hủy",
-                                      item.src_path, item.dst_path))
-            tick()
-            continue
-        try:
-            if os.path.exists(item.dst_path):
-                raise FileExistsError("Tệp đích đã tồn tại")
-            os.rename(tmp, item.dst_path)
-            results.append(ResultItem(item.old_name, item.new_name, True, "Thành công",
-                                      item.src_path, item.dst_path, "rename"))
-        except OSError as exc:
-            _restore(tmp, item.src_path)
-            results.append(ResultItem(item.old_name, item.new_name, False, str(exc),
-                                      item.src_path, item.dst_path))
+    # Đổi tên tại chỗ qua tên tạm (hai pha).
+    def report(index: int, ok: bool, message: str) -> None:
+        item = in_place[index]
+        results.append(ResultItem(item.old_name, item.new_name, ok, message,
+                                  item.src_path, item.dst_path, "rename" if ok else ""))
         tick()
 
-    # Pha 3: sao chép hoặc di chuyển sang thư mục khác.
+    move_in_two_phases([(i.src_path, i.dst_path) for i in in_place], report, cancelled)
+
+    # Sao chép hoặc di chuyển sang thư mục khác.
     for item in others:
         if cancelled():
             results.append(ResultItem(item.old_name, item.new_name, False, "Đã hủy",
@@ -550,12 +524,101 @@ def execute_plan(plan: list[PlanItem], dest_folder: str, copy_mode: bool,
     return results
 
 
-def _restore(tmp: str, original: str) -> None:
-    """Trả file từ tên tạm về tên gốc (dùng khi lỗi hoặc hủy)."""
-    try:
-        os.rename(tmp, original)
-    except OSError:
-        pass
+def move_in_two_phases(pairs: list[tuple[str, str]],
+                       report: Callable[[int, bool, str], None],
+                       cancel: Callable[[], bool] | None = None) -> None:
+    """Đổi tên một nhóm file (nguồn, đích) qua tên tạm, nên hoán đổi và dịch số đều an toàn.
+
+    Không file nào được phép bị kẹt ở tên tạm: file có tên đích đang bị một file đứng yên
+    giữ (bỏ chọn, đang mở, lỗi...) sẽ bị loại TRƯỚC khi file khác chiếm tên cũ của nó.
+    report(vị_trí, thành_công, thông_báo) được gọi đúng một lần cho mỗi cặp.
+    """
+    taken_message = "Đã có file mang tên đích (hoặc file giữ tên đó không đổi được)"
+    moving = set(range(len(pairs)))
+
+    def drop(index: int, message: str) -> None:
+        moving.discard(index)
+        report(index, False, message)
+
+    changed = True
+    while changed:
+        changed = False
+        sources = {_norm(pairs[i][0]) for i in moving}
+        for i in sorted(moving):
+            src, dst = pairs[i]
+            if not os.path.exists(src):
+                drop(i, "Không còn file nguồn")
+                changed = True
+            elif os.path.exists(dst) and _norm(dst) not in sources:
+                drop(i, taken_message)
+                changed = True
+
+    # Pha 1: đổi sang tên tạm. Hủy ở pha này thì trả lại tất cả.
+    temps: dict[int, str] = {}
+    stopped = False
+    for i in sorted(moving):
+        stopped = stopped or bool(cancel and cancel())
+        if stopped:
+            break
+        src = pairs[i][0]
+        tmp = os.path.join(os.path.dirname(src), f".__rn_{uuid.uuid4().hex}.tmp")
+        try:
+            os.rename(src, tmp)
+            temps[i] = tmp
+        except OSError as exc:
+            drop(i, str(exc))
+    if stopped:
+        for i in sorted(moving):
+            message = "Đã hủy"
+            if i in temps:
+                message = _restored_message(temps[i], pairs[i][0], message)
+            drop(i, message)
+        return
+
+    # Nếu có file không rời được tên cũ, các file định chiếm tên đó cũng phải quay về.
+    changed = True
+    while changed:
+        changed = False
+        for i in sorted(moving):
+            src, dst = pairs[i]
+            if os.path.exists(dst):
+                drop(i, _restored_message(temps[i], src, taken_message))
+                changed = True
+
+    # Pha 2: tên tạm -> tên đích. Khi các file nối đuôi nhau (a->b, b->c) thì phải làm trọn.
+    sources = {i: _norm(pairs[i][0]) for i in moving}
+    all_sources = set(sources.values())
+    chained = any(_norm(pairs[i][1]) in all_sources - {sources[i]} for i in moving)
+    for i in sorted(moving):
+        src, dst = pairs[i]
+        if not chained and cancel and cancel():
+            report(i, False, _restored_message(temps[i], src, "Đã hủy"))
+            continue
+        try:
+            if os.path.exists(dst):
+                raise FileExistsError("Tệp đích đã tồn tại")
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.move(temps[i], dst)
+        except OSError as exc:
+            report(i, False, _restored_message(temps[i], src, str(exc)))
+            continue
+        report(i, True, "Thành công")
+
+
+def _restored_message(tmp: str, original: str, message: str) -> str:
+    """Trả file từ tên tạm về tên gốc. Nếu tên gốc đã bị chiếm thì dùng tên nhìn thấy được."""
+    stem, ext = os.path.splitext(original)
+    candidates = [original, f"{stem} (khôi phục){ext}"]
+    candidates += [f"{stem} (khôi phục {n}){ext}" for n in range(2, 100)]
+    for path in candidates:
+        if os.path.exists(path):
+            continue
+        try:
+            os.rename(tmp, path)
+        except OSError:
+            continue
+        return message if path == original else f"{message}. File được giữ tại: {path}"
+    return f"{message}. File đang nằm tại: {tmp}"
 
 
 # ---------------------------------------------------------------- kiểm tra quy chuẩn
@@ -605,13 +668,16 @@ def write_log(log_dir: str, src_folder: str, dest_folder: str, opts: Options,
 
     ok = sum(1 for r in results if r.ok)
     fail = len(results) - ok
+    how = "Sao chép (giữ file gốc)" if copy_mode else "Di chuyển / đổi tên"
+    if copy_mode and any(r.action == "rename" for r in results):
+        how = "Đổi tên trực tiếp với file nằm sẵn trong thư mục đích; file khác được sao chép"
     lines = [
         "NHẬT KÝ ĐỔI TÊN FILE HÀNG LOẠT",
         f"Thời gian      : {now.strftime('%d/%m/%Y %H:%M:%S')}",
         f"Thư mục nguồn  : {src_folder}",
         f"Thư mục đích   : {dest_folder}",
         f"Chế độ         : {MODES.get(opts.mode, opts.mode)}",
-        f"Cách thực hiện : {'Sao chép (giữ file gốc)' if copy_mode else 'Di chuyển / đổi tên'}",
+        f"Cách thực hiện : {how}",
         f"Tổng số file   : {len(results)}  |  Thành công: {ok}  |  Lỗi: {fail}",
         "-" * 70,
     ]

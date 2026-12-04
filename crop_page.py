@@ -24,7 +24,7 @@ from widgets import IntBox
 from adjust import apply_adjust
 from adjust_flow import AdjustFlow
 from adjust_panel import AdjustPanel
-from workers import CropWorker
+from workers import CropWorker, check_outputs
 
 OUT_DIR_NAME = "anh_da_crop"
 
@@ -727,17 +727,22 @@ class CropPage(QWidget):
                                 "Thư mục đầu ra trùng thư mục ảnh gốc và không có hậu tố.\n"
                                 "Hãy chọn thư mục khác hoặc thêm hậu tố để không ghi đè ảnh gốc.")
             return
+        error, overwrite = check_outputs(files, out_dir, suffix)
+        if error:
+            QMessageBox.warning(self, "Tránh ghi đè", error)
+            return
         rw, rh = self.ratio()
         n_custom = sum(1 for f in files if f in self.regions)
         if QMessageBox.question(self, "Xác nhận cắt ảnh",
                                 f"Cắt {len(files)} ảnh về tỷ lệ {rw:g}:{rh:g} và lưu vào:\n{out_dir}\n"
-                                f"Trong đó {n_custom} ảnh dùng vùng cắt riêng.") \
+                                f"Trong đó {n_custom} ảnh dùng vùng cắt riêng.{overwrite}") \
                 != QMessageBox.StandardButton.Yes:
             return
         chosen = set(files)
         regions = {f: r for f, r in self.regions.items() if f in chosen}
+        # ảnh không có vùng riêng: cắt giữa, zoom 100% (đúng như bản xem trước của ảnh đó)
         params = {"adjust_map": self.adjust_flow.adjust_map(files),
-                  "rw": rw, "rh": rh, "zoom": self.zoom, "cx": self.cx, "cy": self.cy,
+                  "rw": rw, "rh": rh, "zoom": 1.0, "cx": 0.5, "cy": 0.5,
                   "out_width": self.out_width.value(), "regions": regions,
                   "mode": self.mode_combo.currentData(), "fill": self.fill_combo.currentData()}
         self._last_out = out_dir

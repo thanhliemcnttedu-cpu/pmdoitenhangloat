@@ -130,7 +130,7 @@ def export_one(src: str, dest: str, rw: float, rh: float, zoom: float, cx: float
         out = out.convertToFormat(QImage.Format.Format_RGB888)
     os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
     writer = QImageWriter(dest)
-    if ext in (".jpg", ".jpeg"):
+    if ext in (".jpg", ".jpeg", ".webp"):
         writer.setQuality(100)
     if not writer.write(out):
         return False, writer.errorString() or "Không ghi được file"
