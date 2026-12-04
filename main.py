@@ -378,7 +378,7 @@ class MainWindow(QMainWindow):
             ("Đổi tên file hàng loạt", "Đổi tên, đánh số lại, sắp xếp A → Z. Xem trước diff ký tự trước khi đổi và hoàn tác an toàn.", PAGE_RENAME, "ĐỔI TÊN"),
             ("Kiểm tra quy chuẩn", "Quét thư mục để tìm file có dấu, khoảng trắng, ký tự lạ hoặc vượt độ dài quy chuẩn.", PAGE_CHECK, "KIỂM TRA"),
             ("Lọc ảnh", "Xem lần lượt, bấm Delete để loại ảnh hỏng. Máy gợi ý ảnh mờ, nhòe, cháy sáng và ảnh chụp liên tiếp.", PAGE_CULL, "LỌC ẢNH"),
-            ("Đóng dấu ảnh", "Đóng chữ hoặc logo PNG lên ảnh, kéo thả vị trí tự do, nhớ vị trí và giữ nguyên kích thước gốc.", PAGE_STAMP, "ĐÓNG DẤU"),
+            ("Đóng dấu ảnh", "Đóng chữ hoặc logo PNG lên ảnh, kéo thả vị trí tự do, nhớ vị trí, xuất ảnh tối thiểu 2K.", PAGE_STAMP, "ĐÓNG DẤU"),
             ("Chỉnh màu ảnh", "Máy tự chỉnh ảnh tối, nhạt màu, kém nét; tinh chỉnh; sao chép và dán cho cả loạt ảnh, xuất rất nhanh.", PAGE_COLOR, "CHỈNH MÀU"),
             ("Crop ảnh về cùng tỷ lệ", "Cắt cả thư mục về một tỷ lệ: vuông, dọc, ngang, 16:9, 16:10… hoặc thêm nền vừa trọn ảnh.", PAGE_CROP, "CẮT ẢNH"),
             ("Lịch sử đổi tên", "Xem lại nhật ký các lần đổi tên trước đây và hoàn tác chỉ với một lần bấm.", PAGE_HISTORY, "LỊCH SỬ"),
@@ -1457,7 +1457,7 @@ class MainWindow(QMainWindow):
             self._place_toast()
 
 
-APP_VERSION = "1.4.2"
+APP_VERSION = "1.4.3"
 
 
 def main():

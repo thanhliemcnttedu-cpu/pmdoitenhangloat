@@ -7,6 +7,7 @@ import tempfile
 
 from PySide6.QtCore import QThread, Signal
 
+import export_size
 import renamer as rn
 from history import save_run
 
@@ -123,9 +124,11 @@ class StampWorker(QThread):
     completed = Signal(list)          # danh sách (tên file, thành công, thông báo)
 
     def __init__(self, files: list[str], cfg, out_dir: str, suffix: str,
-                 overrides: dict[str, dict] | None = None, adjust_map: dict | None = None):
+                 overrides: dict[str, dict] | None = None, adjust_map: dict | None = None,
+                 size: str = export_size.DEFAULT):
         super().__init__()
         self.files, self.cfg, self.out_dir, self.suffix = files, cfg, out_dir, suffix
+        self.size = size
         self.overrides = overrides or {}
         self.adjust_map = adjust_map or {}
         self._cancel = False
@@ -147,7 +150,7 @@ class StampWorker(QThread):
             file_cfg = stamp.with_override(self.cfg, self.overrides.get(src))
             try:
                 ok, msg = stamp.export_one(src, dest, file_cfg, logo,
-                                           adjust_params=_adjust_for(self.adjust_map.get(src)))
+                                           adjust_params=_adjust_for(self.adjust_map.get(src)), size=self.size)
             except Exception as exc:        # một ảnh lỗi (kể cả cv2.error) không được làm treo cả loạt
                 ok, msg = False, str(exc) or "Thiếu bộ nhớ"
             results.append((os.path.basename(src), ok, msg))
@@ -186,7 +189,8 @@ class CropWorker(QThread):
             try:
                 ok, msg = crop.export_one(src, dest, p["rw"], p["rh"], zoom, cx, cy, p["out_width"],
                                           mode=p.get("mode", "crop"), fill=p.get("fill", "#FFFFFF"),
-                                          adjust_params=_adjust_for(p.get("adjust_map", {}).get(src)))
+                                          adjust_params=_adjust_for(p.get("adjust_map", {}).get(src)),
+                                          size=p.get("size", export_size.DEFAULT))
             except Exception as exc:
                 ok, msg = False, str(exc) or "Thiếu bộ nhớ"
             results.append((os.path.basename(src), ok, msg))
@@ -228,9 +232,11 @@ class ColorWorker(QThread):
     report = Signal(str, bool, object)  # đường dẫn ảnh nguồn, thành công, số đo trước/sau hoặc {"error": ...}
 
     def __init__(self, files: list[str], params_map: dict[str, dict], out_dir: str, suffix: str,
-                 auto_each: bool = False, match: float | None = None, extras: dict | None = None):
+                 auto_each: bool = False, match: float | None = None, extras: dict | None = None,
+                 size: str = export_size.DEFAULT):
         super().__init__()
         self.files, self.params_map, self.out_dir, self.suffix = files, params_map, out_dir, suffix
+        self.size = size
         self.auto_each, self.match, self.extras = auto_each, match, extras
         self._cancel = False
 
@@ -246,7 +252,7 @@ class ColorWorker(QThread):
         info: dict = {}
         try:
             params = None if self.auto_each else params_from_dict(self.params_map.get(src))
-            ok, msg = export_adjusted(src, dest, params, match=self.match, extras=self.extras,
+            ok, msg = export_adjusted(src, dest, params, match=self.match, extras=self.extras, size=self.size,
                                       on_step=lambda i: self.stage.emit(src, i), report=info)
         except Exception as exc:
             ok, msg = False, str(exc) or "Thiếu bộ nhớ"

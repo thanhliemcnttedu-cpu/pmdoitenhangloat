@@ -126,9 +126,9 @@ class StampTests(unittest.TestCase):
         jpg_src = os.path.join(self.tmp, "photo.jpg")
         stamp.load_image(src).save(jpg_src, quality=100)
         cfg = stamp.StampConfig(text="Bản quyền", text_pos="bc")
-        ok, _ = stamp.export_one(src, os.path.join(self.tmp, "out", "photo.png"), cfg, None)
+        ok, _ = stamp.export_one(src, os.path.join(self.tmp, "out", "photo.png"), cfg, None, size="orig")
         self.assertTrue(ok)
-        ok, _ = stamp.export_one(jpg_src, os.path.join(self.tmp, "out", "photo.jpg"), cfg, None)
+        ok, _ = stamp.export_one(jpg_src, os.path.join(self.tmp, "out", "photo.jpg"), cfg, None, size="orig")
         self.assertTrue(ok)
         self.assertEqual(stamp.load_image(os.path.join(self.tmp, "out", "photo.png")).size().toTuple(), (900, 600))
         self.assertEqual(stamp.load_image(os.path.join(self.tmp, "out", "photo.jpg")).size().toTuple(), (900, 600))
@@ -243,7 +243,7 @@ class StampTests(unittest.TestCase):
                                 shadow=False, font_pct=15, margin_pct=0, text_opacity=100)
         overrides = {img2: {"text_pos": "br", "text_x": 0.8, "text_y": 0.8,
                            "logo_pos": "br", "logo_x": 0.8, "logo_y": 0.8}}
-        worker = StampWorker([img1, img2], cfg, out_dir, "", overrides=overrides)
+        worker = StampWorker([img1, img2], cfg, out_dir, "", overrides=overrides, size="orig")
         results = []
         worker.completed.connect(results.extend)
         worker.run()

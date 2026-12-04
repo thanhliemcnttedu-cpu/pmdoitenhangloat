@@ -2,7 +2,8 @@
 
 Nguyên tắc:
 - Dùng Qt (QImage/QPainter), không thêm thư viện ngoài.
-- Kích thước và độ phân giải ảnh đầu ra GIỮ NGUYÊN ảnh gốc: không co giãn.
+- Ảnh xuất ra ở độ phân giải đã chọn (mặc định: tối thiểu 2K, ảnh lớn giữ cỡ gốc; xem export_size); đổi cỡ TRƯỚC rồi mới đóng dấu
+  để chữ và logo được vẽ sắc nét ở đúng cỡ cuối cùng.
 - Mọi cỡ chữ, lề, viền, nền và logo đều tính theo tỷ lệ với ảnh, nên bản xem trước
   (ảnh thu nhỏ) và bản xuất (ảnh gốc) trông giống hệt nhau.
 - Vị trí có thể là một trong 9 vị trí cố định, hoặc "free" (tự do, kéo thả):
@@ -19,6 +20,8 @@ from dataclasses import asdict, dataclass, replace
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QImage, QImageReader,
                            QImageWriter, QPainter, QPainterPath, QPen)
+
+import export_size
 
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff")
 
@@ -183,7 +186,7 @@ def layout(cfg: StampConfig, w: float, h: float, logo: QImage | None = None) -> 
 
 
 def render(base: QImage, cfg: StampConfig, logo: QImage | None = None) -> QImage:
-    """Vẽ chữ và logo lên một bản sao của ảnh gốc. Kích thước đầu ra = kích thước ảnh gốc."""
+    """Vẽ chữ và logo lên một bản sao của ảnh. Kích thước đầu ra = kích thước ảnh đưa vào."""
     out = base.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
     w, h = float(out.width()), float(out.height())
     short = min(w, h)
@@ -250,20 +253,21 @@ def render(base: QImage, cfg: StampConfig, logo: QImage | None = None) -> QImage
 
 
 def export_one(src: str, dest: str, cfg: StampConfig, logo: QImage | None,
-               adjust_params=None) -> tuple[bool, str]:
-    """Đóng dấu một ảnh và ghi ra dest. Trả về (thành công, thông báo)."""
+               adjust_params=None, size: str = export_size.DEFAULT) -> tuple[bool, str]:
+    """Đóng dấu một ảnh và ghi ra dest ở độ phân giải size. Trả về (thành công, thông báo)."""
     img = load_image(src)
     if img is None:
         return False, "Không đọc được ảnh"
     if adjust_params is not None:
         from adjust import apply_adjust  # chỉnh ảnh nền trước khi đóng dấu chữ
         img = apply_adjust(img, adjust_params)
+    img = export_size.resize(img, size)
     result = render(img, cfg, logo)
     ext = os.path.splitext(dest)[1].lower()
     if ext in (".jpg", ".jpeg"):
         result = result.convertToFormat(QImage.Format.Format_RGB888)
-    if result.size() != img.size():  # kiểm tra an toàn: không được đổi kích thước
-        return False, "Kích thước đầu ra khác ảnh gốc"
+    if result.size() != img.size():  # kiểm tra an toàn: đóng dấu không được làm đổi kích thước
+        return False, "Kích thước đầu ra bị thay đổi khi đóng dấu"
     os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
     writer = QImageWriter(dest)
     if ext in (".jpg", ".jpeg", ".webp"):

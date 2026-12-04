@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 import stamp
 from store import SettingsStore
 from widgets import FloatBox, IntBox
+import export_size
 from workers import StampWorker, check_outputs
 
 POS_ORDER = ["tl", "tc", "tr", "ml", "mc", "mr", "bl", "bc", "br"]
@@ -111,7 +112,7 @@ class StampPage(QWidget):
         title = QLabel("ĐÓNG DẤU ẢNH")
         title.setProperty("role", "title")
         v.addWidget(title)
-        v.addWidget(_muted("Chữ hoặc logo PNG được đóng lên ảnh, giữ nguyên độ phân giải gốc. "
+        v.addWidget(_muted("Chữ hoặc logo PNG được đóng lên ảnh, xuất ra tối thiểu 2K, ảnh lớn giữ nguyên cỡ. "
                            "Kéo thả chữ/logo trực tiếp trên ảnh xem trước; mọi thiết lập được tự động ghi nhớ."))
         body = QHBoxLayout()
         body.setSpacing(14)
@@ -942,7 +943,8 @@ class StampPage(QWidget):
 
         w, h = self._base_img.width(), self._base_img.height()
         tag = " · ✎ vị trí riêng" if path in self.overrides else ""
-        self.info_label.setText(f"Ảnh gốc {w} × {h} px · đầu ra giữ nguyên {w} × {h} px{tag}")
+        ow, oh = export_size.target_size(w, h)
+        self.info_label.setText(f"Ảnh gốc {w} × {h} px · xuất mặc định: {ow} × {oh} px{tag}")
 
         out = stamp.render(small, cfg, logo)
         lay = stamp.layout(cfg, small.width(), small.height(), logo)
@@ -1064,13 +1066,13 @@ class StampPage(QWidget):
         overrides = {f: ov for f, ov in self.overrides.items() if f in chosen}
         extra = f"\nTrong đó {len(overrides)} ảnh dùng vị trí riêng." if overrides else ""
         extra += overwrite
-        if QMessageBox.question(self, "Xác nhận đóng dấu",
-                                f"Đóng dấu {len(files)} ảnh và lưu vào:\n{out_dir}{extra}") \
-                != QMessageBox.StandardButton.Yes:
+        size = export_size.ask_export_size(self, "Xác nhận đóng dấu",
+                                           f"Đóng dấu {len(files)} ảnh và lưu vào:\n{out_dir}{extra}")
+        if size is None:
             return
         self.save_state()
         self._last_out = out_dir
-        self.worker = StampWorker(files, cfg, out_dir, suffix, overrides=overrides)
+        self.worker = StampWorker(files, cfg, out_dir, suffix, overrides=overrides, size=size)
         self.worker.progress.connect(self._on_progress)
         self.worker.current.connect(self._on_current)
         self.worker.completed.connect(self._on_done)

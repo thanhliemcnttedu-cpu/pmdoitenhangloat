@@ -14,15 +14,15 @@ GUIDES = {
     "color": ("Làm đẹp cả bộ ảnh trong 3 bước", [
         "Bấm «Chọn thư mục ảnh» rồi «Chọn tất cả», hoặc «Chọn một hoặc nhiều ảnh».",
         "Cả bộ: bấm «Làm đều … ảnh đã chọn». Một ảnh: chỉnh tay rồi bấm «Xuất ảnh đang xem».",
-        "Bấm «Xác nhận»; xong thì «Mở thư mục ảnh đã chỉnh». Ảnh gốc vẫn còn nguyên."]),
+        "Bấm «Xác nhận», chọn độ phân giải (sẵn Tự động); xong thì mở thư mục ảnh đã chỉnh."]),
     "stamp": ("Đóng dấu ảnh trong 3 bước", [
         "Chọn thư mục ảnh và tích các ảnh cần đóng dấu.",
         "Nhập chữ hoặc chọn logo PNG, kéo thả tới vị trí muốn đặt.",
-        "Bấm «Đóng dấu ảnh» rồi theo dõi thanh tiến độ ở dưới."]),
+        "Bấm «Đóng dấu ảnh», chọn độ phân giải (sẵn Tự động) rồi theo dõi tiến độ."]),
     "crop": ("Cắt ảnh về cùng tỷ lệ trong 3 bước", [
         "Chọn thư mục ảnh và tích các ảnh cần cắt.",
         "Chọn tỷ lệ, kéo khung cắt cho vừa ý.",
-        "Bấm nút cắt ảnh rồi theo dõi thanh tiến độ ở dưới."]),
+        "Bấm nút cắt ảnh, chọn độ phân giải (sẵn Tự động) rồi theo dõi tiến độ."]),
 }
 
 

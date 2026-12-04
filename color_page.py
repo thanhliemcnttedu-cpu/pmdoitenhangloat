@@ -28,6 +28,7 @@ from adjust import (EXTRAS, GROUP_NAMES, TARGET_MEAN, AdjustParams, apply_adjust
                     params_from_dict, params_to_dict)
 from adjust_panel import AdjustPanel
 from run_view import RunView
+import export_size
 from workers import ColorWorker, ThumbWorker, check_outputs
 
 OUT_DIR_NAME = "anh_da_chinh_mau"
@@ -997,6 +998,9 @@ class ColorPage(QWidget):
         if target is None:
             return
         out_dir, suffix = target
+        size = self._ask_size(len(files), out_dir)
+        if size is None:
+            return
         auto_each = self._pending == "auto"
         match = float(self.sl_target.value()) if self._pending == "match" else None
         params_map = {}
@@ -1007,7 +1011,7 @@ class ColorPage(QWidget):
             self._save_saved()
         title = {"match": "Làm đều sáng và màu", "auto": "Máy chỉnh riêng từng ảnh"}.get(
             self._pending, "Dán chỉnh sửa của ảnh mẫu")
-        self._start_export(files, params_map, out_dir, suffix, title, auto_each=auto_each, match=match,
+        self._start_export(files, params_map, out_dir, suffix, title, size=size, auto_each=auto_each, match=match,
                            extras=self._extras() if (auto_each or match is not None) else None)
 
     def _export_current(self):
@@ -1025,9 +1029,12 @@ class ColorPage(QWidget):
         target = self._output_target([path])
         if target is None:
             return
+        size = self._ask_size(1, target[0])
+        if size is None:
+            return
         self.saved[path] = params_to_dict(p)
         self._save_saved()
-        self._start_export([path], {path: params_to_dict(p)}, *target, "Xuất ảnh đang xem")
+        self._start_export([path], {path: params_to_dict(p)}, *target, "Xuất ảnh đang xem", size=size)
 
     def _output_target(self, files: list[str]) -> tuple[str, str] | None:
         """(thư mục xuất, hậu tố) đã kiểm tra an toàn; None nếu phải dừng hoặc người dùng không đồng ý ghi đè."""
@@ -1050,6 +1057,10 @@ class ColorPage(QWidget):
                 != QMessageBox.StandardButton.Yes:
             return None
         return out_dir, suffix
+
+    def _ask_size(self, count: int, out_dir: str) -> str | None:
+        """Hỏi độ phân giải (chọn sẵn mức mặc định); None nếu người dùng bấm Hủy."""
+        return export_size.ask_export_size(self, "Xuất ảnh đã chỉnh màu", f"Xuất {count} ảnh vào:\n{out_dir}")
 
     def _start_export(self, files: list[str], params_map: dict, out_dir: str, suffix: str, title: str, **options):
         self._done.difference_update(files)

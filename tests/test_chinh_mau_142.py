@@ -17,7 +17,7 @@ import adjust  # noqa: E402
 import color_page  # noqa: E402
 import vision  # noqa: E402
 import workers  # noqa: E402
-from tests.test_color_page import FakeSettings, pump  # noqa: E402
+from tests.test_color_page import FakeSettings, answer_size, pump  # noqa: E402
 
 _app = QApplication.instance() or QApplication([])
 
@@ -102,6 +102,7 @@ class ColorMixTests(unittest.TestCase):
 
 class ColorPageFilesTests(unittest.TestCase):
     def setUp(self):
+        answer_size(self)
         color_page._CLIP = None
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

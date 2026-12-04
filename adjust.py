@@ -614,8 +614,8 @@ def verdict(stats: dict) -> str:
 
 def export_adjusted(src: str, dest: str, p: AdjustParams | None,
                     match: float | None = None, on_step=None, report: dict | None = None,
-                    extras: dict | None = None) -> tuple[bool, str]:
-    """Chỉnh màu một ảnh và ghi ra dest (giữ nguyên kích thước; JPEG chất lượng 100).
+                    extras: dict | None = None, size: str | None = None) -> tuple[bool, str]:
+    """Chỉnh màu một ảnh và ghi ra dest ở độ phân giải size (None = mặc định của export_size; JPEG chất lượng 100).
 
     p = None: tự phân tích và tự chỉnh riêng cho ảnh này (auto_enhance).
     match = mức sáng chung: bỏ qua p, chỉnh để ảnh về đúng mức sáng và độ tươi màu chung (match_params).
@@ -627,8 +627,10 @@ def export_adjusted(src: str, dest: str, p: AdjustParams | None,
 
     from PySide6.QtGui import QImageWriter
 
+    import export_size
     from stamp import load_image
 
+    size = size or export_size.DEFAULT
     step = on_step or (lambda i: None)
     step(0)
     img = load_image(src)
@@ -662,9 +664,11 @@ def export_adjusted(src: str, dest: str, p: AdjustParams | None,
     if sharp_in and sharp_out and sharp_out < sharp_in:      # mềm hơn gốc (do khử nhiễu, da mịn): làm nét bù
         result = apply_adjust(result, AdjustParams(sharpen=min(60, round((sharp_in / sharp_out - 1) * 150) + 6)))
         sharp_out = sharpness(result)
+    result = export_size.resize(result, size)            # đổi cỡ sau cùng, khi ảnh đã chỉnh xong ở đủ chi tiết
     if report is not None:
         after = photo_stats(result)
-        report.update(out=dest, width=img.width(), height=img.height(), ops=describe(p), before=before["mean"],
+        report.update(out=dest, width=result.width(), height=result.height(), size=size,
+                      source_width=img.width(), source_height=img.height(), ops=describe(p), before=before["mean"],
                       after=after["mean"], clip=after["clip"], verdict=verdict(after),
                       sharp_in=sharp_in, sharp_out=sharp_out)
     step(4)
@@ -679,4 +683,4 @@ def export_adjusted(src: str, dest: str, p: AdjustParams | None,
         return False, writer.errorString() or "Không ghi được file"
     if report is not None:
         report["bytes"] = os.path.getsize(dest)
-    return True, f"{img.width()}×{img.height()} px"
+    return True, f"{result.width()}×{result.height()} px"

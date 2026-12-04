@@ -64,7 +64,7 @@ class MatchTests(unittest.TestCase):
             scene(60).save(src, "JPG", 95)
             steps, report = [], {}
             ok, _ = adjust.export_adjusted(src, dest, None, match=adjust.TARGET_MEAN,
-                                           on_step=steps.append, report=report)
+                                           on_step=steps.append, report=report, size="orig")
             self.assertTrue(ok)
             self.assertEqual(steps, [0, 1, 2, 3, 4])
             self.assertEqual((report["width"], report["height"]), (480, 320))

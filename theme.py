@@ -312,13 +312,15 @@ QCheckBox::indicator:checked {
 QRadioButton::indicator {
     width: 17px;
     height: 17px;
-    border-radius: 9px;
-    border: 1.5px solid $border_strong;
+    border-radius: 8px;
+    border: 1px solid $border_strong;
     background: $input;
 }
 QRadioButton::indicator:checked {
-    background: $accent;
-    border: 4px solid $card;
+    width: 9px;
+    height: 9px;
+    border: 5px solid $accent;
+    background: $input;
 }
 
 QListWidget#sidebar {

@@ -24,6 +24,7 @@ from widgets import IntBox
 from adjust import apply_adjust
 from adjust_flow import AdjustFlow
 from adjust_panel import AdjustPanel
+import export_size
 from workers import CropWorker, check_outputs
 
 OUT_DIR_NAME = "anh_da_crop"
@@ -222,12 +223,13 @@ class CropPage(QWidget):
         self.suffix_edit = QLineEdit(placeholderText="Để trống = giữ tên")
         self.out_width = IntBox()
         self.out_width.setRange(0, 10000)
-        self.out_width.setSpecialValueText("Giữ nguyên pixel")
+        self.out_width.setSpecialValueText("Không đặt")
         self.out_width.setSuffix(" px")
         form.addRow("Hậu tố tên:", self.suffix_edit)
         form.addRow("Chiều rộng:", self.out_width)
         lay.addLayout(form)
-        lay.addWidget(_muted("Mặc định giữ nguyên độ phân giải sau khi cắt. Đặt chiều rộng nếu muốn cả lô cùng một cỡ pixel."))
+        lay.addWidget(_muted("Ảnh xuất tối thiểu 2K, ảnh lớn hơn giữ nguyên pixel; khi bấm Cắt ảnh có thể đổi sang 2K, Full HD, 3K. "
+                             "Đặt chiều rộng nếu muốn có thêm lựa chọn xuất đúng chiều rộng đó."))
         v.addWidget(f)
         v.addStretch(1)
 
@@ -733,17 +735,20 @@ class CropPage(QWidget):
             return
         rw, rh = self.ratio()
         n_custom = sum(1 for f in files if f in self.regions)
-        if QMessageBox.question(self, "Xác nhận cắt ảnh",
-                                f"Cắt {len(files)} ảnh về tỷ lệ {rw:g}:{rh:g} và lưu vào:\n{out_dir}\n"
-                                f"Trong đó {n_custom} ảnh dùng vùng cắt riêng.{overwrite}") \
-                != QMessageBox.StandardButton.Yes:
+        size = export_size.ask_export_size(
+            self, "Xác nhận cắt ảnh",
+            f"Cắt {len(files)} ảnh về tỷ lệ {rw:g}:{rh:g} và lưu vào:\n{out_dir}\n"
+            f"Trong đó {n_custom} ảnh dùng vùng cắt riêng.{overwrite}", fixed_width=self.out_width.value())
+        if size is None:
             return
+        fixed = size == export_size.FIXED_WIDTH
         chosen = set(files)
         regions = {f: r for f, r in self.regions.items() if f in chosen}
         # ảnh không có vùng riêng: cắt giữa, zoom 100% (đúng như bản xem trước của ảnh đó)
         params = {"adjust_map": self.adjust_flow.adjust_map(files),
                   "rw": rw, "rh": rh, "zoom": 1.0, "cx": 0.5, "cy": 0.5,
-                  "out_width": self.out_width.value(), "regions": regions,
+                  "out_width": self.out_width.value() if fixed else 0,
+                  "size": "orig" if fixed else size, "regions": regions,
                   "mode": self.mode_combo.currentData(), "fill": self.fill_combo.currentData()}
         self._last_out = out_dir
         self.worker = CropWorker(files, params, out_dir, suffix)

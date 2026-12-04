@@ -187,7 +187,7 @@ class ExportTests(unittest.TestCase):
             files.append(os.path.join(tmp, "khong_co.jpg"))
             out = os.path.join(tmp, "ra")
             params = {f: {"brightness": 20, "saturation": 30, "sharpen": 20} for f in files}
-            worker = ColorWorker(files, params, out, "_x")
+            worker = ColorWorker(files, params, out, "_x", size="orig")
             seen, items = [], []
             worker.progress.connect(lambda d, t: seen.append((d, t)), Qt.ConnectionType.DirectConnection)
             worker.item_done.connect(lambda p, ok: items.append((os.path.basename(p), ok)),

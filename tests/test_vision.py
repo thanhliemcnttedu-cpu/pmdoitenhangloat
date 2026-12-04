@@ -130,7 +130,7 @@ class VisionTests(unittest.TestCase):
             src, dest = os.path.join(tmp, "a.jpg"), os.path.join(tmp, "out", "a.jpg")
             busy_photo().save(src, quality=95)
             report: dict = {}
-            ok, _ = adjust.export_adjusted(src, dest, adjust.AdjustParams(denoise=100), report=report)
+            ok, _ = adjust.export_adjusted(src, dest, adjust.AdjustParams(denoise=100), report=report, size="orig")
             self.assertTrue(ok)
             self.assertGreaterEqual(report["sharp_out"], report["sharp_in"] * 0.98)
             out = QImage(dest)

@@ -5,6 +5,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -38,8 +39,16 @@ def pump(until, timeout=20.0):
     return until()
 
 
+def answer_size(case, key="orig"):
+    """Thay hộp hỏi độ phân giải (hộp thoại chặn) bằng câu trả lời có sẵn."""
+    patcher = mock.patch.object(color_page.export_size, "ask_export_size", return_value=key)
+    case.ask_size = patcher.start()
+    case.addCleanup(patcher.stop)
+
+
 class ColorPageFlowTests(unittest.TestCase):
     def setUp(self):
+        answer_size(self)
         color_page._CLIP = None
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -122,7 +131,6 @@ class ColorPageFlowTests(unittest.TestCase):
         # xuất trùng thư mục gốc mà không có hậu tố: không được chạy
         page.out_edit.setText(self.tmp.name)
         page.btn_paste.click()
-        from unittest import mock
         with mock.patch.object(color_page.QMessageBox, "warning") as warn:
             page.btn_confirm.click()
         warn.assert_called_once()

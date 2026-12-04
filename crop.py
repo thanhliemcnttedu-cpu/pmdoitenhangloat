@@ -5,7 +5,8 @@ Nguyên tắc:
 - Zoom (1.0 = khung lớn nhất có thể trong ảnh; lớn hơn = khung nhỏ hơn, cắt sát hơn).
 - Vị trí khung là tỷ lệ 0..1 của ảnh (cx, cy là tâm khung), nên áp dụng được cho cả lô ảnh.
 - Ảnh dọc, ngang, vuông đều được cắt về đúng tỷ lệ đã chọn.
-- Không phóng to ảnh: chỉ cắt. Chỉ thay đổi kích thước khi người dùng chọn chiều rộng cố định.
+- Sau khi cắt, ảnh được đưa về độ phân giải đã chọn (mặc định: tối thiểu 2K, xem export_size), hoặc về chiều
+  rộng cố định nếu người dùng chọn theo chiều rộng đã đặt (out_width > 0 được ưu tiên).
 """
 
 from __future__ import annotations
@@ -14,6 +15,8 @@ import os
 
 from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QColor, QImage, QImageWriter, QPainter
+
+import export_size
 
 # (nhãn, chiều rộng tỷ lệ, chiều cao tỷ lệ). Dùng "custom" cho tỷ lệ tự nhập.
 RATIOS: dict[str, tuple[str, int, int]] = {
@@ -108,8 +111,8 @@ def fit_image(img: QImage, rw: float, rh: float, fill: str = "#FFFFFF") -> QImag
 
 def export_one(src: str, dest: str, rw: float, rh: float, zoom: float, cx: float, cy: float,
                out_width: int = 0, load=None, mode: str = "crop", fill: str = "#FFFFFF",
-               adjust_params=None) -> tuple[bool, str]:
-    """Cắt (mode='crop') hoặc vừa trọn ảnh (mode='fit') rồi ghi ra dest."""
+               adjust_params=None, size: str = export_size.DEFAULT) -> tuple[bool, str]:
+    """Cắt (mode='crop') hoặc vừa trọn ảnh (mode='fit') rồi ghi ra dest ở độ phân giải size."""
     from stamp import load_image  # dùng chung cách đọc ảnh (xoay theo EXIF)
     img = (load or load_image)(src)
     if img is None:
@@ -125,6 +128,8 @@ def export_one(src: str, dest: str, rw: float, rh: float, zoom: float, cx: float
                              Qt.TransformationMode.SmoothTransformation)
     else:
         out = crop_image(img, rw, rh, zoom, cx, cy, out_width)
+    if not out_width:
+        out = export_size.resize(out, size)
     ext = os.path.splitext(dest)[1].lower()
     if ext in (".jpg", ".jpeg"):
         out = out.convertToFormat(QImage.Format.Format_RGB888)

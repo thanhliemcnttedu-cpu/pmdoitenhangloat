@@ -1,8 +1,8 @@
 # UTF-8
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 4, 2, 0),
-    prodvers=(1, 4, 2, 0),
+    filevers=(1, 4, 3, 0),
+    prodvers=(1, 4, 3, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -14,11 +14,11 @@ VSVersionInfo(
     StringFileInfo([
       StringTable('040904B0', [
         StringStruct('FileDescription', 'Đổi tên và cắt ảnh'),
-        StringStruct('FileVersion', '1.4.2.0'),
+        StringStruct('FileVersion', '1.4.3.0'),
         StringStruct('InternalName', 'DoiTenVaCatAnh'),
         StringStruct('OriginalFilename', 'DoiTenVaCatAnh.exe'),
         StringStruct('ProductName', 'Đổi tên và cắt ảnh'),
-        StringStruct('ProductVersion', '1.4.2')
+        StringStruct('ProductVersion', '1.4.3')
       ])
     ]),
     VarFileInfo([VarStruct('Translation', [1033, 1200])])

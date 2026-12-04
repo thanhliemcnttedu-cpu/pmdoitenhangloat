@@ -10,6 +10,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QAbstractItemView, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
                                QProgressBar, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
+import export_size
 from adjust import STAGES
 
 SLOTS = 4                       # số ảnh tối đa xử lý cùng lúc (xem workers._worker_count)
@@ -173,7 +174,8 @@ class RunView(QWidget):
             before, after = [r["before"] for r in ok], [r["after"] for r in ok]
             lines.append(f"Độ sáng giữa các ảnh: trước {min(before):.0f}–{max(before):.0f}, "
                          f"sau {min(after):.0f}–{max(after):.0f} (càng sát nhau càng đều).")
-        lines.append("Giữ nguyên kích thước ảnh, JPEG chất lượng 100. Ảnh gốc không bị thay đổi.")
+        key = next((r.get("size") for r in ok if r.get("size")), export_size.DEFAULT)
+        lines.append(f"Độ phân giải xuất: {export_size.label(key)}, JPEG chất lượng 100. Ảnh gốc không bị thay đổi.")
         self.summary.setText("\n".join(lines))
 
     def _open_row(self, row: int, _col: int):
