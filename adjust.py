@@ -20,6 +20,15 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage, QPainter
 
 
+# Các màu chỉnh riêng được: (khóa, tên, (trường thứ nhất, tên thanh trượt), (trường độ sáng, tên))
+COLORS = (("red", "Đỏ", ("red_sat", "Độ đậm"), ("red_light", "Độ sáng")),
+          ("yellow", "Vàng", ("yellow_sat", "Độ đậm"), ("yellow_light", "Độ sáng")),
+          ("green", "Xanh lá", ("green_sat", "Độ đậm"), ("green_light", "Độ sáng")),
+          ("blue", "Xanh dương", ("blue_sat", "Độ đậm"), ("blue_light", "Độ sáng")),
+          ("white", "Trắng", ("white_warm", "Lạnh – ấm"), ("white_light", "Độ sáng")))
+COLOR_FIELDS = tuple(field for entry in COLORS for field, _ in entry[2:])
+
+
 @dataclass
 class AdjustParams:
     brightness: int = 0      # -100 .. 100
@@ -40,6 +49,20 @@ class AdjustParams:
     skin: int = 0            # 0 .. 100: da mịn, chỉ trên khuôn mặt tìm thấy
     subject: int = 0         # 0 .. 100: làm sáng riêng người (quanh khuôn mặt và thân)
     sky: int = 0             # 0 .. 100: nhuộm xanh bầu trời trắng (chỉ khi máy nhận ra bầu trời)
+    highlights: int = 0      # -100 .. 100: chỉnh riêng độ sáng của vùng sáng
+    red_sat: int = 0         # chỉnh riêng từng màu, đều -100 .. 100: độ đậm (sat) và độ sáng (light)
+    red_light: int = 0
+    yellow_sat: int = 0
+    yellow_light: int = 0
+    green_sat: int = 0
+    green_light: int = 0
+    blue_sat: int = 0
+    blue_light: int = 0
+    white_warm: int = 0      # vùng trắng: < 0 trắng lạnh, > 0 trắng ấm
+    white_light: int = 0
+
+    def has_color_mix(self) -> bool:
+        return any(getattr(self, name) for name in COLOR_FIELDS)
 
     def is_identity(self) -> bool:
         return (self.brightness == 0 and self.contrast == 0 and abs(self.gamma - 1.0) < 1e-3
@@ -47,7 +70,8 @@ class AdjustParams:
                 and abs(self.gain_r - 1.0) < 1e-3 and abs(self.gain_g - 1.0) < 1e-3
                 and abs(self.gain_b - 1.0) < 1e-3 and not self.auto
                 and self.sharpen == 0 and self.smooth == 0 and self.low == 0 and self.high == 255
-                and self.denoise == 0 and self.skin == 0 and self.subject == 0 and self.sky == 0)
+                and self.denoise == 0 and self.skin == 0 and self.subject == 0 and self.sky == 0
+                and self.highlights == 0 and not self.has_color_mix())
 
 
 def params_to_dict(p: AdjustParams) -> dict:
@@ -75,14 +99,18 @@ def params_from_dict(data: dict | None) -> AdjustParams:
     p.subject = max(0, min(100, int(p.subject)))
     p.sky = max(0, min(100, int(p.sky)))
     p.keep_shadows = bool(p.keep_shadows)
+    for name in ("highlights", *COLOR_FIELDS):
+        setattr(p, name, max(-100, min(100, int(getattr(p, name)))))
     p.low = max(0, min(120, int(p.low)))
     p.high = max(p.low + 1, min(255, int(p.high)))
     return p
 
 
 def build_lut(brightness: int = 0, contrast: int = 0, gamma: float = 1.0,
-              low: int = 0, high: int = 255, keep_shadows: bool = False) -> bytes:
-    """Bảng 256 giá trị: kéo mức (low..high) -> gamma -> tương phản -> độ sáng.
+              low: int = 0, high: int = 255, keep_shadows: bool = False, highlights: int = 0) -> bytes:
+    """Bảng 256 giá trị: kéo mức (low..high) -> gamma -> vùng sáng -> tương phản -> độ sáng.
+
+    highlights chỉ tác động lên phần sáng (từ khoảng 35% trở lên, mạnh dần về phía trắng).
 
     keep_shadows (chỉ khi gamma < 1): trộn gamma theo độ sáng của điểm ảnh, vùng tối gần như giữ nguyên.
     """
@@ -96,6 +124,10 @@ def build_lut(brightness: int = 0, contrast: int = 0, gamma: float = 1.0,
         x = (v - low) / span
         x = min(max(x, 0.0), 1.0)
         x = x * (1.0 - x) + x ** (inv_gamma + 1.0) if soft else x ** inv_gamma
+        if highlights:
+            u = min(max((x - 0.35) / 0.65, 0.0), 1.0)
+            weight = u * u * (3.0 - 2.0 * u)
+            x = min(1.0, x + highlights / 100.0 * (0.22 if highlights > 0 else 0.25) * weight)
         y = (x * 255.0 - 128.0) * c + 128.0 + shift
         table[v] = max(0, min(255, round(y)))
     return bytes(table)
@@ -461,7 +493,7 @@ def apply_adjust(img: QImage, p: AdjustParams, on_detail=None) -> QImage:
         low, high = auto._levels
         high = max(high, low + 1)
         gamma = max(gamma, auto.gamma)
-    base = build_lut(p.brightness, p.contrast, gamma, low, high, p.keep_shadows)
+    base = build_lut(p.brightness, p.contrast, gamma, low, high, p.keep_shadows, p.highlights)
     tables = [_gain_table(base, g) for g in (p.gain_r, p.gain_g, p.gain_b)]
     if p.temperature:
         red_t, blue_t = temperature_luts(p.temperature)
@@ -475,11 +507,15 @@ def apply_adjust(img: QImage, p: AdjustParams, on_detail=None) -> QImage:
         alpha = img.convertToFormat(QImage.Format.Format_Alpha8)
     out = _apply_luts(img.convertToFormat(_RGB32), *tables)
 
-    if on_detail is not None and (p.saturation or p.sharpen or p.smooth or p.denoise or p.skin or p.subject or p.sky):
+    if on_detail is not None and (p.saturation or p.sharpen or p.smooth or p.denoise or p.skin or p.subject or p.sky
+                                  or p.has_color_mix()):
         on_detail()
     if p.denoise or p.skin or p.subject or p.sky:
         import vision
         out = vision.beautify(out, p.denoise, p.subject, p.skin, p.sky)
+    if p.has_color_mix():
+        import vision
+        out = vision.mix_colors(out, p)
     gray = None
     if p.saturation:
         gray = out.convertToFormat(QImage.Format.Format_Grayscale8).convertToFormat(_RGB32)
@@ -530,6 +566,8 @@ def describe(p: AdjustParams) -> str:
         parts.append(f"kéo sáng ×{p.gamma:.2f}")
     elif p.gamma < 0.97:
         parts.append("hạ vùng sáng" + (", giữ vùng tối" if p.keep_shadows else f" ×{p.gamma:.2f}"))
+    if p.highlights:
+        parts.append(f"vùng sáng {p.highlights:+d}")
     if p.brightness:
         parts.append(f"độ sáng {p.brightness:+d}")
     if p.contrast:
@@ -556,6 +594,10 @@ def describe(p: AdjustParams) -> str:
         parts.append(f"da mịn {p.skin}")
     if p.sky:
         parts.append(f"trời xanh {p.sky}")
+    for _, name, *fields_ in COLORS:
+        changed = [f"{label.lower()} {getattr(p, field):+d}" for field, label in fields_ if getattr(p, field)]
+        if changed:
+            parts.append(f"màu {name.lower()}: " + ", ".join(changed))
     return " · ".join(parts) if parts else "giữ nguyên"
 
 

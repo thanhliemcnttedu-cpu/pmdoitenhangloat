@@ -91,7 +91,7 @@ class UndoSafetyTests(Base):
         plan = rn.build_plan(self.src, dst, rn.Options(mode="prefix", prefix="K_"))
         results = rn.execute_plan(plan, dst, True, self.src)
         path = hs.save_run(self.logs, self.src, dst, {}, True, results)
-        with open(os.path.join(dst, "K_c.txt"), "w") as fh:
+        with open(os.path.join(dst, "K_c.txt"), "w", encoding="utf-8") as fh:
             fh.write("đã sửa")
         report = hs.undo_run(path, include_copies=True)
         self.assertEqual(report["removed"], 0)

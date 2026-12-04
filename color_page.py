@@ -1,12 +1,14 @@
 """Trang 'Chỉnh màu ảnh': máy tự chỉnh ảnh mẫu, người dùng tinh chỉnh, rồi dán cho cả loạt ảnh.
 
 Luồng người dùng (thanh 5 bước ở đầu trang luôn chỉ bước đang làm):
-1. Chọn thư mục ảnh. Ảnh hiện thành lưới ảnh thu nhỏ ở cột trái.
+1. Chọn thư mục ảnh, hoặc chọn thẳng một hay nhiều ảnh (kéo thả vào trang cũng được).
+   Ảnh hiện thành lưới ảnh thu nhỏ ở cột trái.
 2. Bấm một ảnh để lấy làm ảnh mẫu: máy tự phân tích (tối, ngả màu, nhạt màu, kém nét) và tự chỉnh.
    Kéo thanh trượt để tinh chỉnh thêm nếu muốn; ảnh xem trước đổi ngay, có chế độ so sánh đôi.
 3. Bấm 'Lưu chỉnh sửa', rồi 'Sao chép chỉnh sửa'.
 4. Tích các ảnh cần áp dụng (hoặc 'Chọn tất cả'), bấm 'Dán chỉnh sửa của ảnh mẫu'.
 5. Bấm 'Xác nhận áp dụng cho N ảnh'. Thanh dưới hiện 'Đã xử lý ảnh i/N · x%'; xong thì mở thư mục xuất.
+Chỉ cần một ảnh: chỉnh xong bấm 'Xuất ảnh đang xem' (lưu chỉnh sửa và xuất đúng ảnh đó, không cần tích).
 """
 
 from __future__ import annotations
@@ -32,7 +34,7 @@ OUT_DIR_NAME = "anh_da_chinh_mau"
 EDITS_KEY = "color_edits"
 THUMB_W, THUMB_H = 102, 68
 
-STEPS = ["1  Chọn thư mục", "2  Chỉnh ảnh mẫu", "3  Lưu và sao chép", "4  Chọn ảnh và dán",
+STEPS = ["1  Chọn ảnh", "2  Chỉnh ảnh mẫu", "3  Lưu và sao chép", "4  Chọn ảnh và dán",
          "5  Xác nhận và xuất"]
 
 # Chỉnh sửa đã sao chép (dùng trong phiên làm việc): {"params": dict, "name": tên ảnh mẫu}
@@ -217,6 +219,7 @@ class ColorPage(QWidget):
 
         self._build()
         self._connect()
+        self.setAcceptDrops(True)
         self._refresh_state()
         app = QApplication.instance()
         if app is not None:
@@ -264,12 +267,16 @@ class ColorPage(QWidget):
         v.addWidget(self._action_bar())
 
     def _left(self) -> QFrame:
-        f, lay = _card("1 · Thư mục ảnh")
+        f, lay = _card("1 · Ảnh cần chỉnh")
         f.setFixedWidth(292)
         self.btn_pick = QPushButton("Chọn thư mục ảnh…", objectName="primary")
         lay.addWidget(self.btn_pick)
+        self.btn_files = QPushButton("Chọn một hoặc nhiều ảnh…")
+        self.btn_files.setToolTip("Mở thẳng các ảnh cần chỉnh (giữ Ctrl hoặc Shift để chọn nhiều ảnh).\n"
+                                  "Cũng có thể kéo ảnh hoặc thư mục rồi thả vào trang này.")
+        lay.addWidget(self.btn_files)
         row = QHBoxLayout()
-        self.folder_edit = QLineEdit(readOnly=True, placeholderText="Chưa chọn thư mục ảnh")
+        self.folder_edit = QLineEdit(readOnly=True, placeholderText="Chưa chọn ảnh")
         self.folder_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.btn_use_src = QPushButton("Dùng nguồn")
         self.btn_use_src.setToolTip("Dùng thư mục nguồn đang mở ở trang Đổi tên")
@@ -347,7 +354,7 @@ class ColorPage(QWidget):
         self.info_label.setWordWrap(False)
         self.info_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         lay.addWidget(self.info_label)
-        self.preview = PreviewLabel("Chọn thư mục ảnh ở cột bên trái để bắt đầu")
+        self.preview = PreviewLabel("Chọn thư mục hoặc chọn ảnh ở cột bên trái để bắt đầu\n(hoặc kéo ảnh thả vào đây)")
         self.preview.dragged.connect(self._drag_split)
         self.preview.setProperty("role", "muted")
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -424,7 +431,7 @@ class ColorPage(QWidget):
                                         hint="Kéo thanh trượt, ảnh xem trước đổi ngay.")
         v.addWidget(self.adjust_panel)
 
-        f, lay = _card("3 · Lưu và sao chép")
+        f, lay = _card("3 · Lưu, xuất hoặc sao chép")
         self.status = _muted("Chưa chọn ảnh mẫu.")
         lay.addWidget(self.status)
         row = self.save_row = QHBoxLayout()
@@ -433,6 +440,10 @@ class ColorPage(QWidget):
         row.addWidget(self.btn_save)
         row.addWidget(self.btn_copy)
         lay.addLayout(row)
+        self.btn_export_card = QPushButton("Lưu và xuất riêng ảnh này", objectName="primary")
+        self.btn_export_card.setToolTip("Xuất đúng ảnh đang xem với các thông số đang chỉnh.\n"
+                                        "Không cần tích ảnh, không cần sao chép hay dán.")
+        lay.addWidget(self.btn_export_card)
         v.addWidget(f)
 
         f, lay = _card("4 · Áp dụng cho nhiều ảnh")
@@ -501,10 +512,13 @@ class ColorPage(QWidget):
         self.btn_cancel = QPushButton("Dừng", objectName="danger")
         self.btn_open = QPushButton("Mở thư mục ảnh đã chỉnh", objectName="primary")
         self.btn_done = QPushButton("Xong")
+        self.btn_export = QPushButton("Xuất ảnh đang xem", objectName="primary")
+        self.btn_export.setToolTip(self.btn_export_card.toolTip())
         h.addWidget(self.bar_label, 2)
         h.addWidget(self.progress, 2)
         h.addWidget(self.eta_label)
         h.addWidget(self.btn_next)
+        h.addWidget(self.btn_export)
         h.addWidget(self.btn_cancel)
         h.addWidget(self.btn_cancel_paste)
         h.addWidget(self.btn_confirm)
@@ -516,6 +530,9 @@ class ColorPage(QWidget):
     # ------------------------------------------------------------------ sự kiện
     def _connect(self):
         self.btn_pick.clicked.connect(self._pick_folder)
+        self.btn_files.clicked.connect(self._pick_files)
+        self.btn_export.clicked.connect(self._export_current)
+        self.btn_export_card.clicked.connect(self._export_current)
         self.btn_use_src.clicked.connect(self._use_source)
         self.btn_all.clicked.connect(lambda: self._check_all(True))
         self.btn_none.clicked.connect(lambda: self._check_all(False))
@@ -553,6 +570,32 @@ class ColorPage(QWidget):
         if folder:
             self.set_folder(folder)
 
+    def _pick_files(self):
+        patterns = " ".join("*" + ext for ext in stamp.IMAGE_EXTS)
+        files, _ = QFileDialog.getOpenFileNames(self, "Chọn một hoặc nhiều ảnh", self.folder or "",
+                                                f"Ảnh ({patterns})")
+        if files:
+            self.set_files(files)
+
+    @staticmethod
+    def _dropped_paths(event) -> list[str]:
+        return [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+
+    def dragEnterEvent(self, event):
+        if self._mode != "busy" and any(os.path.isdir(p) or p.lower().endswith(stamp.IMAGE_EXTS)
+                                        for p in self._dropped_paths(event)):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        if self._mode == "busy":
+            return
+        paths = self._dropped_paths(event)
+        if len(paths) == 1 and os.path.isdir(paths[0]):
+            self.set_folder(paths[0])
+        else:
+            self.set_files(paths)
+        event.acceptProposedAction()
+
     def _use_source(self):
         src = self._default_folder()
         if src and os.path.isdir(src):
@@ -567,27 +610,49 @@ class ColorPage(QWidget):
             self._refresh_state()
 
     def set_folder(self, folder: str):
-        self.folder = os.path.abspath(folder)
-        self.folder_edit.setText(self.folder)
-        self.btn_pick.setToolTip(self.folder)
+        folder = os.path.abspath(folder)
+        try:
+            names = sorted(n for n in os.listdir(folder)
+                           if n.lower().endswith(stamp.IMAGE_EXTS)
+                           and os.path.isfile(os.path.join(folder, n)))
+        except OSError as exc:
+            names = []
+            self.toast.emit(f"Không mở được thư mục: {exc}")
+        self.btn_pick.setToolTip(folder)
+        self._load(folder, [os.path.join(folder, n) for n in names], checked=False,
+                   empty="Thư mục không có ảnh phù hợp")
+
+    def set_files(self, paths: list[str]):
+        """Mở thẳng một hoặc nhiều ảnh (thư mục kèm theo thì lấy ảnh bên trong). Các ảnh được tích sẵn."""
+        found: dict[str, str] = {}
+        for path in map(os.path.abspath, paths):
+            try:
+                inside = [os.path.join(path, n) for n in sorted(os.listdir(path))] if os.path.isdir(path) else [path]
+            except OSError:
+                inside = []
+            for p in inside:
+                if p.lower().endswith(stamp.IMAGE_EXTS) and os.path.isfile(p):
+                    found.setdefault(os.path.normcase(p), p)
+        files = list(found.values())
+        if not files:
+            self.toast.emit("Không có ảnh phù hợp trong các file vừa chọn.")
+            return
+        self._load(os.path.dirname(files[0]), files, checked=True)
+
+    def _load(self, folder: str, files: list[str], checked: bool, empty: str = ""):
+        self.folder = folder
+        self.folder_edit.setText(f"Đã chọn {len(files)} ảnh · {folder}" if checked else folder)
         self._mode, self._pending = "edit", ""
         self._done.clear()
         self.file_list.blockSignals(True)
         self.file_list.clear()
         self._items.clear()
-        try:
-            names = sorted(n for n in os.listdir(self.folder)
-                           if n.lower().endswith(stamp.IMAGE_EXTS)
-                           and os.path.isfile(os.path.join(self.folder, n)))
-        except OSError as exc:
-            names = []
-            self.toast.emit(f"Không mở được thư mục: {exc}")
         blank = _placeholder()
-        for n in names:
-            path = os.path.join(self.folder, n)
+        for path in files:
+            n = os.path.basename(path)
             item = QListWidgetItem(blank, n)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Unchecked)
+            item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
             item.setData(Qt.ItemDataRole.UserRole, path)
             item.setToolTip(n)
             item.setSizeHint(QSize(THUMB_W + 10, THUMB_H + 32))
@@ -599,12 +664,12 @@ class ColorPage(QWidget):
         self._refresh_all_items()
         self._apply_filter()
         self._base_path, self._base_img, self._small_key = "", None, None
-        self._start_thumbs([os.path.join(self.folder, n) for n in names])
+        self._start_thumbs(files)
         if self.file_list.count():
             self.file_list.setCurrentRow(0)
         else:
             self.preview.setPixmap(QPixmap())
-            self.preview.setText("Thư mục không có ảnh phù hợp")
+            self.preview.setText(empty)
             self.notes.setVisible(False)
         self._refresh_state()
 
@@ -738,7 +803,7 @@ class ColorPage(QWidget):
         if not path:
             return False
         current = params_to_dict(self.adjust_panel.params())
-        stored = self.saved.get(path, params_to_dict(AdjustParams()))
+        stored = params_to_dict(params_from_dict(self.saved.get(path)))     # bản lưu cũ thiếu trường mới
         return current != stored
 
     def _step(self) -> int:
@@ -795,6 +860,10 @@ class ColorPage(QWidget):
         self.btn_match.setText(f"Làm đều {n} ảnh đã chọn" if n else "Làm đều các ảnh đã chọn")
         self.btn_match.setEnabled(total > 0)
         self.btn_try.setEnabled(bool(path))
+        can_export = bool(path) and not self.adjust_panel.params().is_identity()
+        self.btn_export_card.setEnabled(can_export)
+        self.btn_export.setEnabled(can_export)
+        self.btn_export.setVisible(self._mode == "edit" and bool(path))
 
         confirm = self._mode == "confirm"
         done = self._mode == "done"
@@ -825,8 +894,8 @@ class ColorPage(QWidget):
                 text, action = "Bước 4: tích các ảnh cần áp dụng ở cột trái, hoặc chọn hết một lần.", "Chọn tất cả ảnh"
             else:
                 text, action = {
-                    1: ("Bước 1: mở thư mục chứa các ảnh cần chỉnh màu.", "Chọn thư mục ảnh…"),
-                    2: ("Bước 2: máy đã chỉnh ảnh mẫu. Tinh chỉnh thêm nếu muốn, vừa ý thì lưu lại.", "Lưu chỉnh sửa"),
+                    1: ("Bước 1: mở thư mục ảnh, hoặc chọn thẳng một hay nhiều ảnh cần chỉnh.", "Chọn thư mục ảnh…"),
+                    2: ("Bước 2: tinh chỉnh ảnh mẫu. Vừa ý thì lưu, hoặc xuất riêng ảnh đang xem.", "Lưu chỉnh sửa"),
                     3: ("Bước 3: sao chép chỉnh sửa của ảnh mẫu để dùng cho các ảnh khác.", "Sao chép chỉnh sửa"),
                     4: (f"Bước 4: đang chọn {n} ảnh. Dán chỉnh sửa của ảnh mẫu cho các ảnh này.",
                         "Dán chỉnh sửa của ảnh mẫu"),
@@ -924,23 +993,10 @@ class ColorPage(QWidget):
         if not files:
             self.toast.emit("Hãy tích ít nhất một ảnh cần áp dụng.")
             return
-        out_dir = self.out_edit.text()
-        suffix = self.suffix_edit.text().strip()
-        if not out_dir:
-            self.toast.emit("Hãy chọn thư mục xuất.")
+        target = self._output_target(files)
+        if target is None:
             return
-        if os.path.normcase(os.path.abspath(out_dir)) == os.path.normcase(self.folder) and not suffix:
-            QMessageBox.warning(self, "Tránh ghi đè",
-                                "Thư mục xuất trùng thư mục ảnh gốc và không có hậu tố.\n"
-                                "Hãy chọn thư mục khác hoặc thêm hậu tố để không ghi đè ảnh gốc.")
-            return
-        error, overwrite = check_outputs(files, out_dir, suffix)
-        if error:
-            QMessageBox.warning(self, "Tránh ghi đè", error)
-            return
-        if overwrite and QMessageBox.question(self, "Xác nhận ghi đè", overwrite.strip() + "\n\nTiếp tục?") \
-                != QMessageBox.StandardButton.Yes:
-            return
+        out_dir, suffix = target
         auto_each = self._pending == "auto"
         match = float(self.sl_target.value()) if self._pending == "match" else None
         params_map = {}
@@ -949,17 +1005,61 @@ class ColorPage(QWidget):
             params_map = {f: dict(_CLIP["params"]) for f in files}
             self.saved.update(params_map)
             self._save_saved()
+        title = {"match": "Làm đều sáng và màu", "auto": "Máy chỉnh riêng từng ảnh"}.get(
+            self._pending, "Dán chỉnh sửa của ảnh mẫu")
+        self._start_export(files, params_map, out_dir, suffix, title, auto_each=auto_each, match=match,
+                           extras=self._extras() if (auto_each or match is not None) else None)
+
+    def _export_current(self):
+        """Lưu chỉnh sửa của ảnh đang xem rồi xuất riêng ảnh đó, không đụng tới ảnh khác."""
+        path = self._current_path()
+        if not path or self._base_img is None:
+            self.toast.emit("Hãy chọn một ảnh đọc được trước.")
+            return
+        if self._mode not in ("edit", "done"):
+            return
+        p = self.adjust_panel.params()
+        if p.is_identity():
+            self.toast.emit("Ảnh này chưa có chỉnh sửa nào: bấm Tự động chỉnh tối ưu hoặc kéo thanh trượt.")
+            return
+        target = self._output_target([path])
+        if target is None:
+            return
+        self.saved[path] = params_to_dict(p)
+        self._save_saved()
+        self._start_export([path], {path: params_to_dict(p)}, *target, "Xuất ảnh đang xem")
+
+    def _output_target(self, files: list[str]) -> tuple[str, str] | None:
+        """(thư mục xuất, hậu tố) đã kiểm tra an toàn; None nếu phải dừng hoặc người dùng không đồng ý ghi đè."""
+        out_dir = self.out_edit.text()
+        suffix = self.suffix_edit.text().strip()
+        if not out_dir:
+            self.toast.emit("Hãy chọn thư mục xuất.")
+            return None
+        real = os.path.normcase(os.path.abspath(out_dir))
+        if not suffix and any(real == os.path.normcase(os.path.dirname(f)) for f in files):
+            QMessageBox.warning(self, "Tránh ghi đè",
+                                "Thư mục xuất trùng thư mục ảnh gốc và không có hậu tố.\n"
+                                "Hãy chọn thư mục khác hoặc thêm hậu tố để không ghi đè ảnh gốc.")
+            return None
+        error, overwrite = check_outputs(files, out_dir, suffix)
+        if error:
+            QMessageBox.warning(self, "Tránh ghi đè", error)
+            return None
+        if overwrite and QMessageBox.question(self, "Xác nhận ghi đè", overwrite.strip() + "\n\nTiếp tục?") \
+                != QMessageBox.StandardButton.Yes:
+            return None
+        return out_dir, suffix
+
+    def _start_export(self, files: list[str], params_map: dict, out_dir: str, suffix: str, title: str, **options):
         self._done.difference_update(files)
         self._refresh_all_items()
         self._last_out = out_dir
         self._started = time.monotonic()
-        self.worker = ColorWorker(files, params_map, out_dir, suffix, auto_each=auto_each, match=match,
-                                  extras=self._extras() if (auto_each or match is not None) else None)
+        self.worker = ColorWorker(files, params_map, out_dir, suffix, **options)
         self.worker.progress.connect(self._on_progress)
         self.worker.item_done.connect(self._on_item_done)
         self.worker.completed.connect(self._on_done)
-        title = {"match": "Làm đều sáng và màu", "auto": "Máy chỉnh riêng từng ảnh"}.get(
-            self._pending, "Dán chỉnh sửa của ảnh mẫu")
         self.run_view.reset(len(files), title, out_dir)
         self.worker.stage.connect(self.run_view.set_stage)
         self.worker.report.connect(self.run_view.add_result)
@@ -1067,7 +1167,7 @@ class ColorPage(QWidget):
         tiny = self.width() < 900          # cửa sổ ở cỡ nhỏ nhất (1024 × 600)
         self.left_panel.setFixedWidth(184 if tiny else 200 if narrow else 292)
         self.lb_target_name.setText("Mức sáng" if tiny else "Mức sáng chung")
-        for b in (self.btn_pick, self.btn_all, self.btn_none):     # cỡ nhỏ nhất: bớt lề để chữ nút không bị cắt
+        for b in (self.btn_pick, self.btn_files, self.btn_all, self.btn_none):     # cỡ nhỏ nhất: bớt lề để chữ nút không bị cắt
             b.setStyleSheet("padding-left: 4px; padding-right: 4px;" if tiny else "")
         self.right_panel.setFixedWidth(316 if narrow else 356)     # hẹp hơn 316 thì nội dung cột phải bị cắt
         self._tiny = tiny
@@ -1077,6 +1177,8 @@ class ColorPage(QWidget):
         self.folder_edit.setVisible(not narrow)
         self.list_hint.setVisible(not narrow)
         self.btn_pick.setText("Chọn thư mục…" if narrow else "Chọn thư mục ảnh…")
+        self.btn_files.setText("Chọn ảnh…" if narrow else "Chọn một hoặc nhiều ảnh…")
+        self.btn_export.setText("Xuất ảnh này" if narrow else "Xuất ảnh đang xem")
         self.btn_all.setText("Tất cả" if narrow else "Chọn tất cả")
         for key, text in (("split", ("So sánh", "So sánh đôi")), ("after", ("Sau", "Sau chỉnh")),
                           ("before", ("Gốc", "Ảnh gốc"))):

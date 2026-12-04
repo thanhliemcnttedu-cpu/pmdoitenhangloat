@@ -42,6 +42,55 @@ def available() -> bool:
     return cv2 is not None and hasattr(cv2, "FaceDetectorYN") and os.path.exists(_model_path())
 
 
+# ------------------------------------------------------------------ chỉnh riêng từng màu
+# Điểm neo (sắc độ 0..360, trọng số): chuyển dần giữa hai màu kề nhau để không lộ ranh giới.
+HUE_WEIGHTS = {"red": ((0, 15, 45, 300, 345, 360), (1, 1, 0, 0, 1, 1)),
+               "yellow": ((0, 20, 40, 65, 85, 360), (0, 0, 1, 1, 0, 0)),
+               "green": ((0, 65, 85, 160, 185, 360), (0, 0, 1, 1, 0, 0)),
+               "blue": ((0, 160, 190, 255, 285, 360), (0, 0, 1, 1, 0, 0))}
+MIX_ROWS = 256      # xử lý từng dải ngang để ảnh lớn không tốn nhiều bộ nhớ
+
+
+def has_cv() -> bool:
+    return cv2 is not None
+
+
+def _mix_strip(bgr, p):
+    """Một dải ảnh BGR uint8 -> dải đã chỉnh màu."""
+    hsv = cv2.cvtColor(bgr.astype(np.float32) / 255.0, cv2.COLOR_BGR2HSV)
+    h, s, v = cv2.split(hsv)
+    colourful = np.clip((s - 0.08) / 0.25, 0.0, 1.0)         # điểm xám, trắng không bị chỉnh theo sắc độ
+    sat_gain = np.zeros_like(s)
+    light_gain = np.zeros_like(s)
+    for key, (hues, weights) in HUE_WEIGHTS.items():
+        sat, light = getattr(p, key + "_sat"), getattr(p, key + "_light")
+        if not (sat or light):
+            continue
+        w = np.interp(h, hues, weights).astype(np.float32) * colourful
+        sat_gain += w * (sat / 100.0)
+        light_gain += w * (light / 100.0)
+    # vùng trắng: rất sáng và gần như không màu (tính trên ảnh trước khi chỉnh)
+    white = np.clip((v - 0.60) / 0.2, 0.0, 1.0) * np.clip((0.30 - s) / 0.18, 0.0, 1.0)
+    s = np.clip(s * (1.0 + sat_gain), 0.0, 1.0)
+    v = np.clip(v * (1.0 + 0.35 * light_gain) * (1.0 + 0.25 * (p.white_light / 100.0) * white), 0.0, 1.0)
+    out = cv2.cvtColor(cv2.merge((h, s, v)), cv2.COLOR_HSV2BGR)
+    if p.white_warm:
+        t = p.white_warm / 100.0 * white
+        out[..., 0] *= 1.0 - 0.14 * t
+        out[..., 2] *= 1.0 + 0.10 * t
+    return np.clip(out * 255.0 + 0.5, 0, 255).astype(np.uint8)
+
+
+def mix_colors(img: QImage, p) -> QImage:
+    """Chỉnh riêng đỏ, vàng, xanh lá, xanh dương, trắng cho một QImage RGB32. Không có OpenCV thì giữ nguyên."""
+    if not has_cv() or not p.has_color_mix():
+        return img
+    bgr = to_bgr(img)
+    for top in range(0, bgr.shape[0], MIX_ROWS):
+        bgr[top:top + MIX_ROWS] = _mix_strip(bgr[top:top + MIX_ROWS], p)
+    return from_bgr(bgr)
+
+
 # ------------------------------------------------------------------ QImage <-> numpy
 def to_bgr(img: QImage):
     """QImage -> mảng BGR (bản sao riêng)."""

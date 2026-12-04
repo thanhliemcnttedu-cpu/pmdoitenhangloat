@@ -12,8 +12,8 @@ GUIDES = {
         "Dùng ← → để xem, bấm ảnh để phóng to; mặt nghi nhắm mắt được khoanh cam.",
         "Bấm Delete để loại ảnh hỏng; lỡ tay thì Ctrl+Z."]),
     "color": ("Làm đẹp cả bộ ảnh trong 3 bước", [
-        "Bấm «Chọn thư mục ảnh», rồi «Chọn tất cả».",
-        "Ở thẻ «Làm nhanh», bấm «Làm đều … ảnh đã chọn» (kèm da mịn, sáng người, khử nhiễu, trời xanh nếu tích).",
+        "Bấm «Chọn thư mục ảnh» rồi «Chọn tất cả», hoặc «Chọn một hoặc nhiều ảnh».",
+        "Cả bộ: bấm «Làm đều … ảnh đã chọn». Một ảnh: chỉnh tay rồi bấm «Xuất ảnh đang xem».",
         "Bấm «Xác nhận»; xong thì «Mở thư mục ảnh đã chỉnh». Ảnh gốc vẫn còn nguyên."]),
     "stamp": ("Đóng dấu ảnh trong 3 bước", [
         "Chọn thư mục ảnh và tích các ảnh cần đóng dấu.",

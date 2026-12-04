@@ -97,8 +97,13 @@ def check_outputs(files: list[str], out_dir: str, suffix: str) -> tuple[str, str
 
     sources = {real(f) for f in files}
     existing = []
+    planned: dict[str, str] = {}
     for src in files:
         dest = output_path(src, out_dir, suffix)
+        other = planned.setdefault(real(dest), src)
+        if other != src:
+            return (f"Hai ảnh sẽ xuất ra cùng một file «{os.path.basename(dest)}»:\n{other}\n{src}\n"
+                    "Hãy xuất riêng từng ảnh hoặc đổi tên một ảnh."), ""
         if real(dest) in sources:
             return (f"File xuất «{os.path.basename(dest)}» trùng với một ảnh gốc đang chọn.\n"
                     "Hãy chọn thư mục khác hoặc đổi hậu tố để không ghi đè ảnh gốc."), ""
